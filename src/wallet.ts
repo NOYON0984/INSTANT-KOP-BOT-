@@ -22,6 +22,7 @@ import { config }   from './config.js';
 import { logger }   from './logger.js';
 import {
   pool,
+  getUser,
   setAdminWalletConfig,
   getAdminWalletConfig,
   saveAdminWalletSessionBundle,
@@ -33,6 +34,7 @@ import {
   ADDR,
   MIN_ADMIN_PAYOUT_BNB_GAS,
   TOKEN_DECIMALS,
+  normalizeAddress,
   buildUsdtTransferCalldata,
   pollTransactionReceipt,
   readBnbBalanceResilient,
@@ -41,16 +43,13 @@ import {
   simulateContractCall,
 } from './bsc.js';
 
+const TRANSIENT_NET_RE =
+  /ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|network error|tls|certificate|502|503|504|429|rate.?limit/i;
+const SESSION_EXPIRED_RE =
+  /SESSION_EXPIRED|UNCONNECTED|TOKEN_EXPIRED|LOGIN_EXPIRED|INVALID_SESSION|not.*logged|not.*signed.?in|please sign in|unauthorized/i;
+
 function normalizeEvmAddress(raw: string, label = 'wallet.address'): string {
-  const trimmed = raw.trim();
-  if (!/^0x[0-9a-fA-F]{40}$/.test(trimmed)) {
-    throw new Error(`Invalid EVM ${label}: "${raw}"`);
-  }
-  const normalized = ethers.getAddress(trimmed.toLowerCase());
-  if (trimmed !== normalized) {
-    logger.info({ label, original: trimmed, normalized }, 'Normalized EVM address to EIP-55 checksum');
-  }
-  return normalized;
+  return normalizeAddress(raw, label);
 }
 
 // ─── baw binary path (portable across npm layouts & OSes) ───────────────────
@@ -79,9 +78,15 @@ function resolveBawBin(): string {
 }
 
 const BAW_BIN = resolveBawBin();
+let bawBinExistsCached = false;
 
 export function bawAvailable(): boolean {
-  return fs.existsSync(BAW_BIN);
+  if (bawBinExistsCached) return true;
+  if (fs.existsSync(BAW_BIN)) {
+    bawBinExistsCached = true;
+    return true;
+  }
+  return false;
 }
 
 export function getBawBinPath(): string {
@@ -112,8 +117,15 @@ const execLocks = new Map<string, Promise<void>>();
 
 // Per-user pairing generation counter — invalidates stale background verifyAndBindSession calls
 // if the user restarts /connect or clicks Cancel before pairing completes.
+const MAX_TRACKED_DIRS   = 5_000;
+const MAX_PAIRING_NONCES = 5_000;
+const ensuredSessionDirs = new Set<string>();
 const pairingNonces = new Map<number, number>();
 function bumpPairingNonce(userId: number): number {
+  if (pairingNonces.size >= MAX_PAIRING_NONCES && !pairingNonces.has(userId)) {
+    const oldestKey = pairingNonces.keys().next().value;
+    if (oldestKey !== undefined) pairingNonces.delete(oldestKey);
+  }
   const next = (pairingNonces.get(userId) ?? 0) + 1;
   pairingNonces.set(userId, next);
   return next;
@@ -142,13 +154,19 @@ export async function callBaw(
       ? path.join(config.BAW_SESSION_ROOT, String(sessionKey))
       : config.BAW_SESSION_ROOT;
 
-    try {
-      fs.mkdirSync(userHome, { recursive: true });
-    } catch (mkdirErr) {
-      return reject(new Error(
-        `Cannot create baw session directory (${userHome}): ${(mkdirErr as Error).message}. ` +
-        `Set BAW_SESSION_ROOT to a writable directory.`,
-      ));
+    if (!ensuredSessionDirs.has(userHome)) {
+      try {
+        fs.mkdirSync(userHome, { recursive: true });
+        if (ensuredSessionDirs.size >= MAX_TRACKED_DIRS) {
+          ensuredSessionDirs.clear();
+        }
+        ensuredSessionDirs.add(userHome);
+      } catch (mkdirErr) {
+        return reject(new Error(
+          `Cannot create baw session directory (${userHome}): ${(mkdirErr as Error).message}. ` +
+          `Set BAW_SESSION_ROOT to a writable directory.`,
+        ));
+      }
     }
 
     const child = spawn(
@@ -178,11 +196,8 @@ export async function callBaw(
       if (code !== 0) {
         // Surface the most useful part of the error
         const detail = stderr.trim() || stdout.trim();
-        const isTransientNetwork =
-          /ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|network error|tls|certificate|502|503|504|429|rate.?limit/i.test(detail);
-        const isExpired =
-          !isTransientNetwork &&
-          /SESSION_EXPIRED|UNCONNECTED|TOKEN_EXPIRED|LOGIN_EXPIRED|INVALID_SESSION|not.*logged|not.*signed.?in|please sign in|unauthorized/i.test(detail);
+        const isTransientNetwork = TRANSIENT_NET_RE.test(detail);
+        const isExpired = !isTransientNetwork && SESSION_EXPIRED_RE.test(detail);
         const shortDetail = detail.replace(/\s+/g, ' ').slice(0, 260);
         const err = new Error(
           isExpired
@@ -469,24 +484,17 @@ export async function isSessionConnectedDb(
   userId: number,
 ): Promise<{ connected: boolean; address?: string; dbAgentId?: string }> {
   try {
-    const { rows } = await pool.query<{
-      is_wallet_connected: boolean;
-      wallet_address: string | null;
-      agent_id_name: string | null;
-    }>(
-      'SELECT is_wallet_connected, wallet_address, agent_id_name FROM users WHERE telegram_user_id=$1',
-      [userId],
-    );
-    if (!rows.length || !rows[0].is_wallet_connected) {
+    const dbUser = await getUser(userId);
+    if (!dbUser || !dbUser.is_wallet_connected) {
       const mem = sessions.get(userId);
       if (!mem?.walletAddress) return { connected: false };
       const sameWalletAsDb =
-        rows[0]?.wallet_address != null &&
-        rows[0].wallet_address.toLowerCase() === mem.walletAddress.toLowerCase();
+        dbUser?.wallet_address != null &&
+        dbUser.wallet_address.toLowerCase() === mem.walletAddress.toLowerCase();
       return {
         connected: true,
         address: mem.walletAddress,
-        dbAgentId: sameWalletAsDb ? (rows[0]?.agent_id_name ?? undefined) : undefined,
+        dbAgentId: sameWalletAsDb ? (dbUser?.agent_id_name ?? undefined) : undefined,
       };
     }
     // Restore from baw if memory is cold
@@ -495,29 +503,29 @@ export async function isSessionConnectedDb(
       if (refreshed?.walletAddress) {
         // NEVER carry over a previous wallet's agent_id_name if the user switched wallets
         const sameWalletAsDb =
-          rows[0].wallet_address != null &&
-          rows[0].wallet_address.toLowerCase() === refreshed.walletAddress.toLowerCase();
-        const safeAgentId = refreshed.agentIdName ?? (sameWalletAsDb ? (rows[0].agent_id_name ?? '') : '');
+          dbUser.wallet_address != null &&
+          dbUser.wallet_address.toLowerCase() === refreshed.walletAddress.toLowerCase();
+        const safeAgentId = refreshed.agentIdName ?? (sameWalletAsDb ? (dbUser.agent_id_name ?? '') : '');
         await markSessionConnected(userId, refreshed.walletAddress, safeAgentId);
-      } else if (rows[0].wallet_address) {
+      } else if (dbUser.wallet_address) {
         sessions.set(userId, {
           qrCodeId: '',
           urlForWeb: '',
           expireAt: Date.now() + 86_400_000,
-          walletAddress: rows[0].wallet_address,
-          agentIdName: rows[0].agent_id_name ?? undefined,
+          walletAddress: dbUser.wallet_address,
+          agentIdName: dbUser.agent_id_name ?? undefined,
         });
       }
     }
-    const activeAddress = sessions.get(userId)?.walletAddress ?? rows[0].wallet_address ?? undefined;
+    const activeAddress = sessions.get(userId)?.walletAddress ?? dbUser.wallet_address ?? undefined;
     const sameWalletAsDb =
       activeAddress != null &&
-      rows[0].wallet_address != null &&
-      rows[0].wallet_address.toLowerCase() === activeAddress.toLowerCase();
+      dbUser.wallet_address != null &&
+      dbUser.wallet_address.toLowerCase() === activeAddress.toLowerCase();
     return {
       connected: true,
       address: activeAddress,
-      dbAgentId: sameWalletAsDb ? (rows[0].agent_id_name ?? undefined) : undefined,
+      dbAgentId: sameWalletAsDb ? (dbUser.agent_id_name ?? undefined) : undefined,
     };
   } catch (dbErr) {
     logger.error({ dbErr, userId }, 'isSessionConnectedDb failed — falling back to in-memory session');

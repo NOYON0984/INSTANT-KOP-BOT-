@@ -40,10 +40,11 @@ Every mint transaction automatically uses the hardcoded referrer (never `0x0`, n
    - Wallet is underfunded (USDT or BNB) or already minted (`minted > 0` / `remaining < 10`)
    - Developer Mode is OFF / expired / balance cap exceeded
    - User clicks Cancel or `baw` session expires
-6. **Pre-Summary BEP-20 Payment Wallet Prompt, Final Report & Admin Notification:**
-   - Right after Steps A–E finish (and before sending the final summary), prompts the user in Bangla to paste a valid **BEP-20 (`0x...`)** payout wallet address or tap **⏭️ স্কিপ (এজেন্ট ওয়ালেটে পেমেন্ট)** (defaults to their connected Agent Wallet).
-   - Strictly validates pasted addresses against `/^0x[a-fA-F0-9]{40}$/` (rejecting invalid formats in Bangla) and saves `payout_wallet_address` + `payout_mode` (`CUSTOM_BEP20` or `AGENT_WALLET_SKIPPED`) in PostgreSQL `executions`.
-   - Delivers ONE complete final summary to the user including their selected payout wallet, and sends an HTML admin payout alert with the payout address wrapped in `<code>0x...</code>` for one-click copy.
+6. **Post-Cycle Payment Choice, Auto-Payout, Final Report & Admin Notification:**
+   - Right after Steps A–E finish, asks where the user wants to receive payment and displays two clear buttons: **Get Payment in Bep20 USDT address** and **Get Payment in Agent wallet** (plus **🏠 Main Menu**).
+   - Choosing **Get Payment in Bep20 USDT address** prompts for a valid **BEP-20 (`0x...`)** wallet address (strictly validated against `/^0x[a-fA-F0-9]{40}$/`) and immediately processes payment to that address (`CUSTOM_BEP20`).
+   - Choosing **Get Payment in Agent wallet** immediately processes payment directly to the user's connected Agent Wallet (`AGENT_WALLET_SKIPPED`) without requiring an address paste.
+   - Delivers ONE complete English final summary to the user including their selected payout wallet, and sends an HTML admin payout alert with the payout address wrapped in `<code>0x...</code>` for one-click copy.
 
 ---
 

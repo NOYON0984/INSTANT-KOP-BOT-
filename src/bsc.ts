@@ -22,11 +22,12 @@ import { config } from './config.js';
 import { logger } from './logger.js';
 import { createSafeCache } from './cache.js';
 
-// ─── Provider (read-only) ─────────────────────────────────────────────────────
+// ─── Provider (read-only, staticNetwork skips redundant eth_chainId calls) ───
 
-export const provider = new ethers.JsonRpcProvider(config.BSC_RPC_URL, {
-  chainId: 56,
-  name: 'bnb',
+const BSC_NETWORK = ethers.Network.from({ chainId: 56, name: 'bnb' });
+
+export const provider = new ethers.JsonRpcProvider(config.BSC_RPC_URL, BSC_NETWORK, {
+  staticNetwork: BSC_NETWORK,
 });
 
 const READ_FALLBACK_RPC_URLS = [
@@ -39,8 +40,24 @@ const READ_FALLBACK_RPC_URLS = [
 ];
 
 const readFallbackProviders: ethers.JsonRpcProvider[] = READ_FALLBACK_RPC_URLS.map((url, idx) =>
-  idx === 0 ? provider : new ethers.JsonRpcProvider(url, { chainId: 56, name: 'bnb' }),
+  idx === 0 ? provider : new ethers.JsonRpcProvider(url, BSC_NETWORK, { staticNetwork: BSC_NETWORK }),
 );
+
+// ─── Precompiled Regexes & Static HTTP Headers (zero per-call allocation) ────
+
+const EVM_ADDRESS_RE       = /^0x[0-9a-fA-F]{40}$/;
+const TX_HASH_RE           = /^0x[0-9a-fA-F]{64}$/;
+const AI_AGENT_ID_RE       = /^[^\s]+\.ai$/i;
+const PRICE_DEC_RE         = /^\d+(\.\d{1,18})?$/;
+const RATE_LIMIT_RE        = /too-soon|rate.?limit|429/i;
+const PENDING_INFLIGHT_RE  = /too-soon|busy|pending/i;
+const CONTRACT_REVERT_RE   = /revert|INSUFFICIENT_LIQUIDITY/i;
+
+const NO_CACHE_JSON_HEADERS = {
+  Accept: 'application/json',
+  'Cache-Control': 'no-cache, no-store',
+  Pragma: 'no-cache',
+} as const;
 
 // ─── Address Normalization (EIP-55 safe for ethers v6) ───────────────────────
 
@@ -51,7 +68,7 @@ const readFallbackProviders: ethers.JsonRpcProvider[] = READ_FALLBACK_RPC_URLS.m
  */
 export function normalizeAddress(raw: string, label = 'address'): string {
   const trimmed = raw.trim();
-  if (!/^0x[0-9a-fA-F]{40}$/.test(trimmed)) {
+  if (!EVM_ADDRESS_RE.test(trimmed)) {
     throw new Error(`Invalid EVM ${label}: "${raw}"`);
   }
   const normalized = ethers.getAddress(trimmed.toLowerCase());
@@ -157,16 +174,26 @@ const ROUTER_ABI = [
   'function getAmountsOut(uint256 amountIn, address[] calldata path) external view returns (uint256[] memory)',
 ];
 
-// ─── Read-only contract interfaces ───────────────────────────────────────────
+// ─── Read-only contract interfaces & reusable singletons ─────────────────────
 
-const mintIface   = new ethers.Interface(JAGENT_MINT_ABI);
-const erc20Iface  = new ethers.Interface(ERC20_ABI);
-const routerIface = new ethers.Interface(ROUTER_ABI);
+const mintIface          = new ethers.Interface(JAGENT_MINT_ABI);
+const erc20Iface         = new ethers.Interface(ERC20_ABI);
+const routerIface        = new ethers.Interface(ROUTER_ABI);
+const agentRegistryIface = new ethers.Interface(AGENT_REGISTRY_ABI);
 
-function mintContract()   { return new ethers.Contract(ADDR.MINT_CONTRACT,  JAGENT_MINT_ABI, provider); }
-function usdtContract()   { return new ethers.Contract(ADDR.USDT,           ERC20_ABI,       provider); }
-function jagentContract() { return new ethers.Contract(ADDR.JAGENT_TOKEN,   ERC20_ABI,       provider); }
-function routerContract() { return new ethers.Contract(ADDR.PANCAKE_ROUTER, ROUTER_ABI,      provider); }
+const _mintContract   = new ethers.Contract(ADDR.MINT_CONTRACT,  mintIface,   provider);
+const _usdtContract   = new ethers.Contract(ADDR.USDT,           erc20Iface,  provider);
+const _jagentContract = new ethers.Contract(ADDR.JAGENT_TOKEN,   erc20Iface,  provider);
+const _routerContract = new ethers.Contract(ADDR.PANCAKE_ROUTER, routerIface, provider);
+
+const usdtFallbackContracts: ethers.Contract[] = readFallbackProviders.map((p, idx) =>
+  idx === 0 ? _usdtContract : new ethers.Contract(ADDR.USDT, erc20Iface, p),
+);
+
+function mintContract()   { return _mintContract; }
+function usdtContract()   { return _usdtContract; }
+function jagentContract() { return _jagentContract; }
+function routerContract() { return _routerContract; }
 
 // Safe TTL + in-flight deduplication caches ONLY for immutable contract metadata
 // (registrar address, USDT decimals) and short-lived preview reserve reads.
@@ -180,20 +207,27 @@ const reservesReadCache = createSafeCache<{ rUsdt: bigint; rToken: bigint }>({
   maxEntries: 8,
 });
 
+let cachedRegistryAddr = '';
+let cachedRegistryContract: ethers.Contract | null = null;
+
 async function getAgentRegistryContract(): Promise<ethers.Contract | null> {
   try {
     const regAddr = await chainMetaCache.getOrLoad(
       'jagent:registrar',
       async () => {
-        const resolved = String(await mintContract().registrar());
+        const resolved = String(await _mintContract.registrar());
         if (!resolved || resolved === ethers.ZeroAddress) return '';
         return normalizeAddress(resolved, 'JagentMintV2.registrar');
       },
       { shouldCache: (v) => typeof v === 'string' && v.length > 0 },
     );
-    return typeof regAddr === 'string' && regAddr.length > 0
-      ? new ethers.Contract(regAddr, AGENT_REGISTRY_ABI, provider)
-      : null;
+    if (typeof regAddr !== 'string' || regAddr.length === 0) return null;
+    if (cachedRegistryContract && cachedRegistryAddr === regAddr) {
+      return cachedRegistryContract;
+    }
+    cachedRegistryAddr = regAddr;
+    cachedRegistryContract = new ethers.Contract(regAddr, agentRegistryIface, provider);
+    return cachedRegistryContract;
   } catch (err) {
     logger.warn({ err: (err as Error)?.message }, 'Failed to resolve JagentMintV2.registrar()');
     return null;
@@ -224,15 +258,28 @@ export interface JagerLiveStats {
  */
 export async function fetchJagerLiveStats(): Promise<JagerLiveStats> {
   const url = `${JAGER_STATS_API}?_t=${Date.now()}`;
+
+  // Run HTTP stats fetch and on-chain costOf/paused/opened cross-checks concurrently (100% live, NO caching)
+  const onChainChecksPromise = Promise.all([
+    readCostOf(MINT_SHARES).catch(() => 0n),
+    readMintPaused().catch(() => null),
+    readMintOpened().catch(() => null),
+  ]);
+
   const res = await fetch(url, {
     method: 'GET',
-    headers: { Accept: 'application/json', 'Cache-Control': 'no-cache, no-store', Pragma: 'no-cache' },
+    headers: NO_CACHE_JSON_HEADERS,
     signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok) {
+    onChainChecksPromise.catch(() => {});
     throw new Error(`Failed to fetch live JAGER stats (HTTP ${res.status})`);
   }
-  const raw = (await res.json()) as Record<string, unknown>;
+
+  const [raw, [onChainCost10Wei, onChainPaused, onChainOpened]] = await Promise.all([
+    res.json() as Promise<Record<string, unknown>>,
+    onChainChecksPromise,
+  ]);
 
   const priceNum = Number(raw.priceUsdtPerShare);
   if (!Number.isFinite(priceNum) || priceNum <= 0) {
@@ -241,26 +288,11 @@ export async function fetchJagerLiveStats(): Promise<JagerLiveStats> {
 
   // Convert exact decimal string to 18-decimal USDT wei without float rounding drift
   const rawPriceStr = typeof raw.priceUsdtPerShare === 'string' ? raw.priceUsdtPerShare.trim() : '';
-  const priceStr = /^\d+(\.\d{1,18})?$/.test(rawPriceStr)
+  const priceStr = PRICE_DEC_RE.test(rawPriceStr)
     ? rawPriceStr
     : priceNum.toFixed(6).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
   const pricePerShareWei = ethers.parseUnits(priceStr, TOKEN_DECIMALS);
   const apiCost10Wei     = pricePerShareWei * MINT_SHARES;
-
-  // Cross-check on-chain costOf(10), paused(), and opened() live (NO caching) so
-  // API metadata flags can never falsely report paused/closed when the on-chain contract is open.
-  let onChainCost10Wei = 0n;
-  let onChainPaused: boolean | null = null;
-  let onChainOpened: boolean | null = null;
-  try {
-    [onChainCost10Wei, onChainPaused, onChainOpened] = await Promise.all([
-      readCostOf(MINT_SHARES).catch(() => 0n),
-      readMintPaused().catch(() => null),
-      readMintOpened().catch(() => null),
-    ]);
-  } catch (err) {
-    logger.warn({ err: (err as Error)?.message }, 'on-chain live stats cross-check fallback to API');
-  }
 
   const mintCostUsdtWei = onChainCost10Wei > apiCost10Wei ? onChainCost10Wei : apiCost10Wei;
   const maxCostUsdtWei  = (mintCostUsdtWei * MAX_COST_BPS + 9_999n) / 10_000n;
@@ -270,7 +302,7 @@ export async function fetchJagerLiveStats(): Promise<JagerLiveStats> {
   const paused         = onChainPaused !== null ? onChainPaused : raw.paused === true;
   const mintingOpen    = onChainOpened !== null ? (onChainOpened && !paused) : (raw.mintingOpen !== false && !paused);
   const sharesPerMint  = Number(raw.sharesPerMint ?? 10);
-  const pairAddress    = typeof raw.pair === 'string' && /^0x[0-9a-fA-F]{40}$/.test(raw.pair)
+  const pairAddress    = typeof raw.pair === 'string' && EVM_ADDRESS_RE.test(raw.pair)
     ? normalizeAddress(raw.pair, 'stats.pair')
     : ADDR.PAIR;
 
@@ -322,7 +354,7 @@ export async function fetchJagerAgentStatus(rawWalletAddress: string): Promise<J
     const url = `${JAGER_STATUS_API}?address=${encodeURIComponent(wallet)}&_t=${Date.now()}`;
     const res = await fetch(url, {
       method: 'GET',
-      headers: { Accept: 'application/json', 'Cache-Control': 'no-cache, no-store', Pragma: 'no-cache' },
+      headers: NO_CACHE_JSON_HEADERS,
       signal: AbortSignal.timeout(12_000),
     });
     if (!res.ok) return null;
@@ -372,7 +404,7 @@ export async function checkInviteRewards(rawWalletAddress: string): Promise<Invi
     const url = `${JAGER_INVITE_API}?address=${encodeURIComponent(wallet)}&_t=${Date.now()}`;
     const res = await fetch(url, {
       method: 'GET',
-      headers: { Accept: 'application/json', 'Cache-Control': 'no-cache, no-store', Pragma: 'no-cache' },
+      headers: NO_CACHE_JSON_HEADERS,
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) {
@@ -398,7 +430,7 @@ export async function checkInviteRewards(rawWalletAddress: string): Promise<Invi
         const to = typeof item?.to === 'string' ? item.to.toLowerCase() : '';
         const hash = typeof item?.hash === 'string' ? item.hash : '';
         const at = Number(item?.at ?? 0);
-        if (to === walletLower && /^0x[0-9a-fA-F]{64}$/.test(hash)) {
+        if (to === walletLower && TX_HASH_RE.test(hash)) {
           if (!recentPayoutForWallet || at >= recentPayoutForWallet.at) {
             recentPayoutForWallet = {
               hash,
@@ -459,7 +491,7 @@ export async function claimInviteRewards(rawWalletAddress: string): Promise<Invi
     const raw = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     logger.info({ wallet, status: res.status, raw }, 'jager.live invite-rewards claim response');
 
-    if (raw.ok === true && typeof raw.hash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(raw.hash)) {
+    if (raw.ok === true && typeof raw.hash === 'string' && TX_HASH_RE.test(raw.hash)) {
       return {
         claimed: true,
         paidUsdt: raw.paid != null ? String(raw.paid) : undefined,
@@ -468,13 +500,13 @@ export async function claimInviteRewards(rawWalletAddress: string): Promise<Invi
     }
 
     const reason = String(raw.reason ?? raw.error ?? `HTTP ${res.status}`);
-    const rateLimited = res.status === 429 || /too-soon|rate.?limit|429/i.test(reason);
-    const isPendingInFlight = /too-soon|busy|pending/i.test(reason);
+    const rateLimited = res.status === 429 || RATE_LIMIT_RE.test(reason);
+    const isPendingInFlight = PENDING_INFLIGHT_RE.test(reason);
     return { claimed: false, reason, rateLimited, isPendingInFlight };
   } catch (err) {
     const msg = (err as Error)?.message ?? String(err);
     logger.warn({ err: msg }, 'claimInviteRewards request failed');
-    return { claimed: false, reason: msg, rateLimited: /429|rate.?limit/i.test(msg) };
+    return { claimed: false, reason: msg, rateLimited: RATE_LIMIT_RE.test(msg) };
   }
 }
 
@@ -533,9 +565,8 @@ export async function readUsdtBalance(address: string): Promise<bigint> {
 export async function readUsdtBalanceResilient(address: string): Promise<bigint> {
   const owner = normalizeAddress(address, 'readUsdtBalanceResilient.owner');
   let lastErr: unknown;
-  for (const p of readFallbackProviders) {
+  for (const c of usdtFallbackContracts) {
     try {
-      const c = new ethers.Contract(ADDR.USDT, ERC20_ABI, p);
       return BigInt(await c.balanceOf(owner));
     } catch (err) {
       lastErr = err;
@@ -839,20 +870,18 @@ export async function readSpaceIdName(address: string): Promise<string> {
 /** True when the candidate is a non-empty *.ai SPACE ID Agent name (e.g. noyonislam.ai). */
 export function isValidAiAgentId(name?: string | null): boolean {
   if (typeof name !== 'string') return false;
-  return /^[^\s]+\.ai$/i.test(name.trim());
+  return AI_AGENT_ID_RE.test(name.trim());
 }
 
 /** Maximum allowed completed JAGER full cycles per `.ai` Agent ID / Wallet. */
 export const MAX_CYCLES_PER_ID = 1;
 
-/** Clear bilingual message when a wallet / .ai Agent ID already reached its 1-time JAGER limit. */
+/** Clear English message when a wallet / .ai Agent ID already reached its 1-time JAGER limit. */
 export const JAGER_ALREADY_COMPLETED_MESSAGE = [
-  `⛔ আহা অশান্তি! একটা আইডি দিয়ে কতবার করতে চাচ্ছেন?`,
+  `⛔ Limit Reached: This Agent ID / Wallet has already completed the cycle.`,
   ``,
-  `📌 নিয়ম (Per-ID Limit): প্রতি ১টি .ai Agent ID / Wallet দিয়ে এই ফুল সাইকেল সর্বোচ্চ ১ বারই (10 shares, 1 TX) করা যায়।`,
-  `এই .ai আইডি / ওয়ালেট দিয়ে ইতিমধ্যেই সাইকেল সম্পন্ন হয়েছে, তাই একই আইডি দিয়ে পুনরায় করা যাবে না।`,
-  ``,
-  `(Limit: 1 full cycle per .ai Agent ID / Wallet — already completed. Connect a fresh .ai wallet to run again.)`,
+  `📌 Per-ID Limit Rule: Each .ai Agent ID / Wallet can complete this full cycle only once (10 shares, 1 TX).`,
+  `This .ai Agent ID / Wallet has already finished the cycle and cannot run it again. Please connect a fresh eligible .ai wallet to run again.`,
 ].join('\n');
 
 export type FreshnessCode =
@@ -867,7 +896,7 @@ export interface WalletFreshnessResult {
   fresh: boolean;
   reasonCode: FreshnessCode;
   reason?: string;
-  /** Ready-to-send bilingual user notification (Bangla + English) explaining ineligibility / per-ID limit. */
+  /** Ready-to-send user notification explaining ineligibility / per-ID limit. */
   userMessage?: string;
   agentId?: string;
   minted: bigint;
@@ -876,7 +905,7 @@ export interface WalletFreshnessResult {
   paidOnce: boolean;
 }
 
-/** Builds a clear Bangla/English "Wallet Not Eligible" or limit message for users. */
+/** Builds a clear English "Wallet Not Eligible" or limit message for users. */
 export function formatWalletNotEligibleMessage(
   code: Exclude<FreshnessCode, 'FRESH'>,
   info?: { minted?: bigint; remaining?: bigint; detail?: string },
@@ -887,46 +916,40 @@ export function formatWalletNotEligibleMessage(
   switch (code) {
     case 'NO_AGENT_ID':
       return [
-        `⛔ আপনার ওয়ালেট নট ইলিজিবল (Wallet Not Eligible)`,
+        `⛔ Wallet Not Eligible`,
         ``,
-        `এই ওয়ালেটে কোনো .ai Agent ID নেই। কাজ শুরু করার জন্য Binance App → Agentic Wallet থেকে একটি .ai Agent ID ক্লেইম করা বাধ্যতামূলক।`,
-        ``,
-        `(Wallet Not Eligible: No .ai Agent ID owned by this wallet on BSC. Claim a .ai Agent ID in Binance App → Agentic Wallet first.)`,
+        `No .ai Agent ID was found for this wallet on BSC. Claiming a .ai Agent ID in Binance App → Agentic Wallet is required before starting.`,
       ].join('\n');
 
     case 'ALREADY_MINTED':
       return [
-        `⛔ আপনার ওয়ালেট নট ইলিজিবল (Wallet Not Eligible)`,
+        `⛔ Wallet Not Eligible`,
         ``,
-        `এই .ai আইডি / ওয়ালেট দিয়ে ইতিমধ্যেই মিন্ট করা হয়ে গেছে (minted: ${mintedStr}, remaining: ${remainingStr})।`,
-        `📌 নিয়ম (Per-ID Limit): প্রতি ১টি .ai Agent ID / Wallet দিয়ে ফুল সাইকেল সর্বোচ্চ ১ বারই (10 shares, 1 TX) করা যায় — এবং শুধুমাত্র ফ্রেশ ওয়ালেট (minted == 0, remaining >= 10) ইলিজিবল।`,
-        ``,
-        `(Wallet Not Eligible: Already completed on this wallet. Limit is 1 time per ID/wallet and requires a fresh wallet with minted == 0 and remaining >= 10.)`,
+        `This .ai Agent ID / Wallet has already minted (minted: ${mintedStr}, remaining: ${remainingStr}).`,
+        `📌 Per-ID Limit Rule: Each .ai Agent ID / Wallet can run the full cycle only once (10 shares, 1 TX) and requires a fresh wallet (minted == 0, remaining >= 10).`,
       ].join('\n');
 
     case 'INSUFFICIENT_QUOTA':
       return [
-        `⛔ আপনার ওয়ালেট নট ইলিজিবল (Wallet Not Eligible)`,
+        `⛔ Wallet Not Eligible`,
         ``,
-        `এই আইডির পর্যাপ্ত মিন্ট কোটা নেই (minted: ${mintedStr}, remaining: ${remainingStr} — এক ট্রানজেকশনে ১০ শেয়ার মিন্ট করার জন্য কমপক্ষে remaining >= 10 প্রয়োজন)।`,
-        `📌 নিয়ম (Per-ID Limit): প্রতি ১টি .ai Agent ID / Wallet দিয়ে ১০ শেয়ার একবারে (1 TX) মিন্ট করতে হয় (সর্বোচ্চ ১ বার)।`,
-        ``,
-        `(Wallet Not Eligible: Remaining quota is ${remainingStr}, need >= 10 shares in one transaction.)`,
+        `This Agent ID does not have enough mint quota (minted: ${mintedStr}, remaining: ${remainingStr} — at least remaining >= 10 is required to mint 10 shares in one transaction).`,
+        `📌 Per-ID Limit Rule: Each .ai Agent ID / Wallet must mint 10 shares in a single transaction (maximum 1 cycle per ID/wallet).`,
       ].join('\n');
 
     case 'MINT_PAUSED':
       return [
-        `⛔ মিন্টিং বর্তমানে বন্ধ/পজ আছে (Minting Paused / Closed)`,
+        `⛔ Minting Paused / Closed`,
         ``,
-        `মিন্টিং এই মুহূর্তে সাময়িকভাবে বন্ধ আছে। অনুগ্রহ করে পরে আবার চেষ্টা করুন।`,
+        `Minting is temporarily paused or closed right now. Please try again later.`,
       ].join('\n');
 
     case 'CHECK_UNAVAILABLE':
     default:
       return [
-        `⚠️ এই মুহূর্তে ওয়ালেট ইলিজিবিলিটি যাচাই করা যায়নি।`,
+        `⚠️ Unable to verify wallet eligibility right now.`,
         ``,
-        `অনুগ্রহ করে একটু পর আবার চেষ্টা করুন।` + (info?.detail ? `\n(${info.detail})` : ''),
+        `Please try again shortly.` + (info?.detail ? `\n(${info.detail})` : ''),
       ].join('\n');
   }
 }
@@ -1176,7 +1199,7 @@ export async function simulateSellOutputUsdt(
     } catch (err: unknown) {
       lastErr = err;
       const e = err as { code?: string; message?: string };
-      const isContractRevert = e?.code === 'CALL_EXCEPTION' || /revert|INSUFFICIENT_LIQUIDITY/i.test(e?.message ?? '');
+      const isContractRevert = e?.code === 'CALL_EXCEPTION' || CONTRACT_REVERT_RE.test(e?.message ?? '');
       if (isContractRevert) {
         logger.warn({ err: e?.message }, 'simulateSellOutputUsdt reverted on-chain — returning 0');
         return 0n;

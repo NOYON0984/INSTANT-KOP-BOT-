@@ -7,7 +7,6 @@ import {
   generatePairingUri,
   verifyAndBindSession,
   syncAgentId,
-  clearSession,
 } from '../wallet.js';
 import {
   ADDR,
@@ -18,7 +17,6 @@ import { generateQrBuffer } from '../qr.js';
 import {
   safeUpdateUser,
   hasCompletedCycleForAgent,
-  resetUserWalletBinding,
   getWithdrawAmountUsdt,
 } from '../db.js';
 import { isUserLocked } from '../executor.js';
@@ -27,14 +25,11 @@ import { isAdminId } from '../config.js';
 import { KB } from '../keyboards.js';
 import { logger } from '../logger.js';
 import { invalidateUserStartCache } from '../startCache.js';
+import { safeAnswerCb, disconnectAndResetUserWallet } from './utils.js';
 
 const ADMIN_USER_MODE_BLOCKED_MSG =
   '🛡️ Admin Role Isolation: Admin accounts cannot use regular user wallet pairing or task execution.\n\n' +
   'Use /admin → "💼 Connect Admin Wallet" (/admin_wallet) to manage the Admin Auto-Payment Treasury Wallet.';
-
-async function safeAnswerCb(ctx: Context, text?: string): Promise<void> {
-  try { if (ctx.callbackQuery) await ctx.answerCbQuery(text); } catch { /* ok */ }
-}
 
 /**
  * Authoritative on-connect eligibility check scoped strictly to the current
@@ -115,7 +110,7 @@ async function checkConnectedWalletStatus(
     );
     return {
       blocked: true,
-      message: freshness.userMessage ?? `⛔ আপনার ওয়ালেট নট ইলিজিবল (Wallet Not Eligible)\n\n${freshness.reason ?? 'Wallet does not meet eligibility requirements.'}`,
+      message: freshness.userMessage ?? `⛔ Wallet Not Eligible\n\n${freshness.reason ?? 'Wallet does not meet eligibility requirements.'}`,
       keyboard: KB.start,
       keepSession: freshness.reasonCode === 'MINT_PAUSED' || freshness.reasonCode === 'CHECK_UNAVAILABLE',
     };
@@ -148,17 +143,25 @@ export async function handleConnectWallet(ctx: Context): Promise<void> {
   if (pendingStage) {
     if (pendingStage === 'awaiting_claim') {
       const amt = getWithdrawAmountUsdt();
-      await safeAnswerCb(ctx, 'আগে রিওয়ার্ড ক্লেইম করুন');
+      await safeAnswerCb(ctx, 'Please claim your reward first');
       await ctx.reply(
-        `🎁 নতুন ওয়ালেট কানেক্ট করার আগে অনুগ্রহ করে আপনার সম্পন্ন হওয়া সাইকেলের রিওয়ার্ড (${amt} USDT) ক্লেইম করুন।`,
+        `🎁 Before connecting a new wallet, please claim your reward (${amt} USDT) for your completed cycle.`,
         KB.claimReward(amt),
       );
       return;
     }
-    await safeAnswerCb(ctx, 'পেমেন্ট ওয়ালেট দিন বা স্কিপ করুন');
+    if (pendingStage === 'awaiting_bep20_address') {
+      await safeAnswerCb(ctx, 'Please enter your BEP-20 USDT address');
+      await ctx.reply(
+        '💳 Before connecting a new wallet, please enter your valid BEP-20 USDT address (0x...) or tap "Get Payment in Agent wallet" below.',
+        KB.payoutBep20Input,
+      );
+      return;
+    }
+    await safeAnswerCb(ctx, 'Please choose a payment option first');
     await ctx.reply(
-      '💳 নতুন ওয়ালেট কানেক্ট করার আগে অনুগ্রহ করে আপনার সম্পন্ন হওয়া সাইকেলের BEP-20 পেমেন্ট ওয়ালেট অ্যাড্রেসটি পাঠান অথবা "স্কিপ" বাটনে ক্লিক করুন।',
-      KB.payoutWalletPrompt,
+      '💳 Before connecting a new wallet, please choose how you want to receive payment for your completed cycle using one of the two buttons below.',
+      KB.payoutChoice,
     );
     return;
   }
@@ -195,11 +198,9 @@ export async function handleConnectWallet(ctx: Context): Promise<void> {
           await ctx.reply(status.message, KB.afterConnect);
           return;
         }
-        // Automatically sign out the completed/ineligible wallet so the user can immediately
+        // Automatically sign out the completed/ineligible wallet concurrently so the user can immediately
         // pair a different eligible .ai Agent ID / wallet on their next tap.
-        try { await clearSession(userId); } catch { /* ignore */ }
-        try { await resetUserWalletBinding(userId); } catch { /* ignore */ }
-        invalidateUserStartCache(userId);
+        await disconnectAndResetUserWallet(userId);
         await ctx.reply(
           `${status.message}\n\n` +
           `🔄 This wallet has been signed out automatically. Tap "🔗 Connect Your Binance Wallet" to connect a different eligible .ai wallet.`,
@@ -265,10 +266,8 @@ export async function handleConnectWallet(ctx: Context): Promise<void> {
               await ctx.reply(status.message, KB.afterConnect);
               return;
             }
-            // Automatically clear blocked/already-completed wallet so user can pair a fresh .ai wallet right away
-            try { await clearSession(userId); } catch { /* ignore */ }
-            try { await resetUserWalletBinding(userId); } catch { /* ignore */ }
-            invalidateUserStartCache(userId);
+            // Automatically clear blocked/already-completed wallet concurrently so user can pair a fresh .ai wallet right away
+            await disconnectAndResetUserWallet(userId);
             await ctx.reply(
               `${status.message}\n\n` +
               `🔄 This wallet has been signed out automatically. Tap "🔗 Connect Your Binance Wallet" to connect a different eligible .ai wallet.`,
@@ -326,34 +325,32 @@ export async function handleSwitchWallet(ctx: Context): Promise<void> {
   if (pendingStage) {
     if (pendingStage === 'awaiting_claim') {
       const amt = getWithdrawAmountUsdt();
-      await safeAnswerCb(ctx, 'আগে রিওয়ার্ড ক্লেইম করুন');
+      await safeAnswerCb(ctx, 'Please claim your reward first');
       await ctx.reply(
-        `🎁 নতুন ওয়ালেট কানেক্ট করার আগে অনুগ্রহ করে আপনার সম্পন্ন হওয়া সাইকেলের রিওয়ার্ড (${amt} USDT) ক্লেইম করুন।`,
+        `🎁 Before connecting a new wallet, please claim your reward (${amt} USDT) for your completed cycle.`,
         KB.claimReward(amt),
       );
       return;
     }
-    await safeAnswerCb(ctx, 'পেমেন্ট ওয়ালেট দিন বা স্কিপ করুন');
+    if (pendingStage === 'awaiting_bep20_address') {
+      await safeAnswerCb(ctx, 'Please enter your BEP-20 USDT address');
+      await ctx.reply(
+        '💳 Before connecting a new wallet, please enter your valid BEP-20 USDT address (0x...) or tap "Get Payment in Agent wallet" below.',
+        KB.payoutBep20Input,
+      );
+      return;
+    }
+    await safeAnswerCb(ctx, 'Please choose a payment option first');
     await ctx.reply(
-      '💳 নতুন ওয়ালেট কানেক্ট করার আগে অনুগ্রহ করে আপনার সম্পন্ন হওয়া সাইকেলের BEP-20 পেমেন্ট ওয়ালেট অ্যাড্রেসটি পাঠান অথবা "স্কিপ" বাটনে ক্লিক করুন।',
-      KB.payoutWalletPrompt,
+      '💳 Before connecting a new wallet, please choose how you want to receive payment for your completed cycle using one of the two buttons below.',
+      KB.payoutChoice,
     );
     return;
   }
 
   await safeAnswerCb(ctx, 'Switching to a new wallet…');
 
-  try {
-    await clearSession(userId);
-  } catch (err) {
-    logger.warn({ err, userId }, 'handleSwitchWallet: clearSession error (continuing)');
-  }
-  try {
-    await resetUserWalletBinding(userId);
-  } catch (err) {
-    logger.warn({ err, userId }, 'handleSwitchWallet: resetUserWalletBinding error (continuing)');
-  }
-  invalidateUserStartCache(userId);
+  await disconnectAndResetUserWallet(userId);
 
   await handleConnectWallet(ctx);
 }

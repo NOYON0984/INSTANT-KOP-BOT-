@@ -9,7 +9,8 @@ import {
   handleCompleteProcess,
   handleConfirmExecuteCycle,
   handleCancelPreview,
-  handleSkipPayoutWallet,
+  handleChooseBep20Payout,
+  handleChooseAgentWalletPayout,
   handleClaimReward,
   handlePayoutWalletInput,
 } from './execute.js';
@@ -40,6 +41,13 @@ import {
 import { isSessionConnected } from '../wallet.js';
 import { BTN, KB, isClaimRewardButtonText } from '../keyboards.js';
 import { isAdminId } from '../config.js';
+
+const ADMIN_RESTRICTED_BTNS = new Set<string>([
+  BTN.ADMIN_ANNOUNCEMENT,
+  BTN.ADMIN_SLOTS,
+  BTN.ADMIN_SLOTS_SET,
+  BTN.ADMIN_SLOTS_ADD,
+]);
 
 export async function handleMessage(ctx: Context): Promise<void> {
   const text = (ctx.message as { text?: string })?.text;
@@ -135,12 +143,7 @@ export async function handleMessage(ctx: Context): Promise<void> {
   }
 
   // Strictly block non-admin attempts to trigger admin-only controls (Announcement / Slot System)
-  if (
-    trimmed === BTN.ADMIN_ANNOUNCEMENT ||
-    trimmed === BTN.ADMIN_SLOTS ||
-    trimmed === BTN.ADMIN_SLOTS_SET ||
-    trimmed === BTN.ADMIN_SLOTS_ADD
-  ) {
+  if (ADMIN_RESTRICTED_BTNS.has(trimmed)) {
     const connected = userId ? isSessionConnected(userId) : false;
     await ctx.reply(
       '⛔ Unauthorized. This option is restricted to bot administrators.',
@@ -165,8 +168,10 @@ export async function handleMessage(ctx: Context): Promise<void> {
       return handleConfirmExecuteCycle(ctx);
     case BTN.CANCEL_PREVIEW:
       return handleCancelPreview(ctx);
-    case BTN.SKIP_PAYOUT:
-      return handleSkipPayoutWallet(ctx);
+    case BTN.PAYOUT_BEP20:
+      return handleChooseBep20Payout(ctx);
+    case BTN.PAYOUT_AGENT_WALLET:
+      return handleChooseAgentWalletPayout(ctx);
     case BTN.MY_JOBS:
       return handleMyJobs(ctx);
     case BTN.CANCEL:
@@ -176,7 +181,7 @@ export async function handleMessage(ctx: Context): Promise<void> {
       break;
   }
 
-  // 4. Capture pasted BEP-20 payment wallet address (or typed Skip) before Gemini routing
+  // 4. Capture pasted BEP-20 payment wallet address (or prompt payment choice) before Gemini routing
   if (await handlePayoutWalletInput(ctx, text)) return;
 
   // 5. Free-text natural-language intent routing via Gemini

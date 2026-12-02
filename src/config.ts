@@ -85,7 +85,9 @@ export const config = {
   BAW_SESSION_ROOT:          resolvedSessionRoot,
 } as const;
 
+const adminIdSet = new Set<number>(adminIds);
+
 export function isAdminId(userId?: number | null): boolean {
   if (typeof userId !== 'number') return false;
-  return config.ADMIN_IDS.includes(userId);
+  return adminIdSet.has(userId);
 }

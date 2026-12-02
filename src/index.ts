@@ -28,6 +28,8 @@ import {
   handleCompleteProcess,
   handleConfirmExecuteCycle,
   handleCancelPreview,
+  handleChooseBep20Payout,
+  handleChooseAgentWalletPayout,
   handleSkipPayoutWallet,
   handleClaimReward,
 } from './handlers/execute.js';
@@ -53,9 +55,11 @@ import { handleMessage }       from './handlers/message.js';
 
 const bot = new Telegraf(config.TELEGRAM_BOT_TOKEN);
 
+const STATUS_CMD_RE = /^\/(status|my_jobs)(?:@\S+)?(?:\s|$)/i;
+
 function isStatusOnlyRequest(ctx: { message?: unknown; callbackQuery?: unknown }): boolean {
   const text = (ctx.message as { text?: string } | undefined)?.text?.trim() ?? '';
-  if (/^\/(status|my_jobs)(?:@\S+)?(?:\s|$)/i.test(text)) return true;
+  if (STATUS_CMD_RE.test(text)) return true;
   if (text === BTN.MY_JOBS) return true;
   const cbData = (ctx.callbackQuery as { data?: string } | undefined)?.data;
   if (cbData === 'my_jobs') return true;
@@ -82,13 +86,13 @@ bot.use(async (ctx, next) => {
       if (emergency) {
         try {
           if (ctx.callbackQuery) {
-            await ctx.answerCbQuery('বট আপডেট হচ্ছে।');
+            await ctx.answerCbQuery('Bot is currently updating.');
           }
         } catch { /* ignore */ }
         try {
           await ctx.reply(
-            `⚠️ কিছু যান্ত্রিক ত্রুটির কারণে সমস্যা হচ্ছে, বটটা আপডেট হচ্ছে।\n\n` +
-            `📊 আপনি শুধুমাত্র "${BTN.MY_JOBS}" বাটনে ক্লিক করে আপনার সম্পন্ন করা কাজের সংখ্যা দেখতে পারবেন।`,
+            `⚠️ Due to a temporary technical issue, the bot is currently being updated.\n\n` +
+            `📊 You can still tap "${BTN.MY_JOBS}" below to view your completed account/cycle count.`,
             KB.shutdownStatusOnly,
           );
         } catch { /* ignore */ }
@@ -98,13 +102,13 @@ bot.use(async (ctx, next) => {
       if (slotEnded) {
         try {
           if (ctx.callbackQuery) {
-            await ctx.answerCbQuery('আপাতত Slot End!');
+            await ctx.answerCbQuery('Slots are currently full!');
           }
         } catch { /* ignore */ }
         try {
           await ctx.reply(
             `⛔ ${SLOT_EXHAUSTED_BROADCAST_MESSAGE}\n\n` +
-            `📊 আপনি শুধুমাত্র নিচের "${BTN.MY_JOBS}" বাটনে ক্লিক করে আপনার সম্পন্ন করা অ্যাকাউন্ট/সাইকেলের সংখ্যা দেখতে পারবেন।`,
+            `📊 You can still tap "${BTN.MY_JOBS}" below to view your completed account/cycle count.`,
             KB.shutdownStatusOnly,
           );
         } catch { /* ignore */ }
@@ -113,13 +117,13 @@ bot.use(async (ctx, next) => {
 
       try {
         if (ctx.callbackQuery) {
-          await ctx.answerCbQuery('বট বর্তমানে বন্ধ আছে।');
+          await ctx.answerCbQuery('Bot is currently paused.');
         }
       } catch { /* ignore */ }
       try {
         await ctx.reply(
-          `⛔ বটটি বর্তমানে অ্যাডমিন কর্তৃক সাময়িকভাবে বন্ধ রাখা হয়েছে। অনুগ্রহ করে পরে আবার চেষ্টা করুন।\n\n` +
-          `📊 আপনি শুধুমাত্র নিচের "${BTN.MY_JOBS}" বাটনে ক্লিক করে আপনার সম্পন্ন করা অ্যাকাউন্ট/সাইকেলের সংখ্যা দেখতে পারবেন।`,
+          `⛔ The bot is temporarily paused by the administrator. Please try again later.\n\n` +
+          `📊 You can still tap "${BTN.MY_JOBS}" below to view your completed account/cycle count.`,
           KB.shutdownStatusOnly,
         );
       } catch { /* ignore */ }
@@ -164,6 +168,8 @@ bot.action('switch_wallet',         handleSwitchWallet);
 bot.action('complete_process',      handleCompleteProcess);
 bot.action('confirm_execute_cycle', handleConfirmExecuteCycle);
 bot.action('cancel_preview',        handleCancelPreview);
+bot.action('payout_bep20',          handleChooseBep20Payout);
+bot.action('payout_agent_wallet',   handleChooseAgentWalletPayout);
 bot.action('skip_payout_wallet',    handleSkipPayoutWallet);
 bot.action('claim_reward',          handleClaimReward);
 bot.action('my_jobs',               handleMyJobs);

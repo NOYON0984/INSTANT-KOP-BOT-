@@ -50,14 +50,27 @@ import { cancelAllNonAdminExecutions, CLAIM_MAX_ATTEMPTS } from '../executor.js'
 import { config, isAdminId } from '../config.js';
 import { BTN, KB } from '../keyboards.js';
 import { logger } from '../logger.js';
+import { safeAnswerCb, sleepMs, TELEGRAM_SAFE_MAX_LEN } from './utils.js';
 
-const TELEGRAM_MAX_LEN = 3900;
+const TELEGRAM_MAX_LEN = TELEGRAM_SAFE_MAX_LEN;
 const BROADCAST_PACE_MS = 60;          // ~16 msgs/sec: gentle pacing well inside Telegram limits
 const BROADCAST_MAX_429_RETRIES = 2;   // retry per recipient if Telegram returns HTTP 429
 const BROADCAST_MAX_RETRY_WAIT_MS = 60_000;
 const MAX_SLOT_INPUT = 1_000_000;
 
-export const SLOT_EXHAUSTED_BROADCAST_MESSAGE = 'আপাতত Slot End পরবর্তী Slot এর জন্য অপেক্ষা করুন!';
+// Precompiled regexes for admin commands & broadcast error matching
+const WITHDRAW_ARG_RE       = /^\/admin_withdraw(?:@\S+)?\s+(.+)$/i;
+const ANNOUNCEMENT_ARG_RE   = /^\/(?:admin_)?announcement(?:@\S+)?\s+([\s\S]+)$/i;
+const SLOTS_ARG_RE          = /^\/(?:admin_)?slots(?:@\S+)?\s+(.+)$/i;
+const SLOTS_ADD_RE          = /^(?:add\s+\+?|\+)(\d+)$/i;
+const SLOTS_SET_RE          = /^(?:set\s+)?(\d+)$/i;
+const CANCEL_WORD_RE        = /^cancel$/i;
+const DIGITS_ONLY_RE        = /^\d+$/;
+const RETRY_AFTER_RE        = /retry after (\d+)/i;
+const PERMANENT_CHAT_ERR_RE =
+  /bot was blocked by the user|user is deactivated|chat not found|have no rights to send|USER_IS_BLOCKED|PEER_ID_INVALID/i;
+
+export const SLOT_EXHAUSTED_BROADCAST_MESSAGE = 'Slots are currently full. Please wait for the next slot!';
 
 const awaitingWithdrawAmountAdmins = new Set<number>();
 const awaitingAnnouncementAdmins   = new Set<number>();
@@ -78,14 +91,6 @@ export function clearAdminAnnouncementPrompt(adminId: number): void {
 /** Clears any pending interactive Slot input prompt for an admin (e.g., on Home or navigation). */
 export function clearAdminSlotPrompt(adminId: number): void {
   awaitingSlotInputAdmins.delete(adminId);
-}
-
-async function safeAnswerCb(ctx: Context, text?: string): Promise<void> {
-  try {
-    if (ctx.callbackQuery) await ctx.answerCbQuery(text);
-  } catch {
-    // not a callback context — ignore
-  }
 }
 
 async function guardAdmin(ctx: Context): Promise<boolean> {
@@ -472,9 +477,9 @@ export async function handleAdminResume(ctx: Context): Promise<void> {
   const slots = getSlotState();
   if (slots.remaining <= 0) {
     await ctx.reply(
-      `⚠️ বট চালু করা যায়নি — বর্তমানে বাকি স্লট ০ (0)!\n\n` +
+      `⚠️ Cannot resume the bot — remaining slots are currently 0!\n\n` +
       `• Remaining Slots: ${slots.remaining} / ${slots.total}\n` +
-      `• আগে "${BTN.ADMIN_SLOTS}" (/admin_slots) থেকে নতুন স্লট সেট বা অ্যাড করুন, তারপর আবার "${BTN.ADMIN_RESUME}" চাপুন।`,
+      `• First set or add new slots from "${BTN.ADMIN_SLOTS}" (/admin_slots), then tap "${BTN.ADMIN_RESUME}" again.`,
       KB.adminSlots,
     );
     return;
@@ -626,7 +631,7 @@ export async function handleAdminDisconnectWallet(ctx: Context): Promise<void> {
   );
 }
 
-/** /admin_mint_info or "ℹ️ মিন্ট ইনফো" — strictly admin-only full mint source, URLs, contracts & live status */
+/** /admin_mint_info or "ℹ️ Mint Info" — strictly admin-only full mint source, URLs, contracts & live status */
 export async function handleAdminMintInfo(ctx: Context): Promise<void> {
   if (!(await guardAdmin(ctx))) return;
   await safeAnswerCb(ctx, 'Loading Mint Info…');
@@ -662,7 +667,7 @@ export async function handleAdminMintInfo(ctx: Context): Promise<void> {
     : [`• Treasury Wallet: 🔴 Not connected (${adminWallet?.error ?? 'run /admin_wallet'})`];
 
   const lines = [
-    `ℹ️ মিন্ট ইনফো — Admin-Only Full Configuration`,
+    `ℹ️ Mint Info — Admin-Only Full Configuration`,
     `(Hidden from all regular users)`,
     ``,
     `🌐 Source Website & API Endpoints:`,
@@ -714,7 +719,7 @@ export async function handleAdminAdjustWithdraw(ctx: Context): Promise<void> {
 
   // Check if called as `/admin_withdraw 1.5` with inline argument
   const rawText = (ctx.message as { text?: string } | undefined)?.text?.trim() ?? '';
-  const argMatch = rawText.match(/^\/admin_withdraw(?:@\S+)?\s+(.+)$/i);
+  const argMatch = rawText.match(WITHDRAW_ARG_RE);
   if (argMatch && argMatch[1]) {
     awaitingWithdrawAmountAdmins.delete(adminId);
     const res = await setWithdrawAmountUsdt(argMatch[1]);
@@ -723,7 +728,7 @@ export async function handleAdminAdjustWithdraw(ctx: Context): Promise<void> {
       return;
     }
     await ctx.reply(
-      `✅ অ্যাডজাস্ট উইথড্র অ্যামাউন্ট আপডেট হয়েছে! (Withdraw Amount Updated)\n\n` +
+      `✅ Withdraw Amount Updated!\n\n` +
       `• New Reward per Claim: ${res.amount} USDT (BEP-20)\n` +
       `• Persistence: ${res.persisted ? 'Saved to database (survives restarts)' : 'Saved in memory (DB degraded)'}`,
       KB.adminMenu,
@@ -735,10 +740,9 @@ export async function handleAdminAdjustWithdraw(ctx: Context): Promise<void> {
   awaitingWithdrawAmountAdmins.add(adminId);
 
   await ctx.reply(
-    `💵 অ্যাডজাস্ট উইথড্র অ্যামাউন্ট (Adjust Withdraw Amount)\n\n` +
+    `💵 Adjust Withdraw Amount\n\n` +
     `• Current Reward per Claim: ${getWithdrawAmountUsdt()} USDT (BEP-20)\n\n` +
-    `নতুন USDT ($) পরিমাণ লিখে পাঠান (যেমন: 1, 1.5, 2.25) অথবা বাতিল করতে "${BTN.CANCEL}" বাটনে চাপুন।\n` +
-    `(Reply with the new USDT reward amount per completed claim, or tap "${BTN.CANCEL}" to abort.)`,
+    `Please reply with the new USDT reward amount per completed claim (e.g. 1, 1.5, 2.25), or tap "${BTN.CANCEL}" to abort.`,
     KB.adminWithdrawPrompt,
   );
 }
@@ -754,7 +758,7 @@ export async function handleAdminWithdrawAmountInput(ctx: Context, rawText: stri
   }
 
   const trimmed = rawText.trim();
-  if (trimmed === BTN.CANCEL || /^(cancel|বাতিল)$/i.test(trimmed)) {
+  if (trimmed === BTN.CANCEL || CANCEL_WORD_RE.test(trimmed)) {
     awaitingWithdrawAmountAdmins.delete(adminId);
     await ctx.reply(
       `❌ Withdraw amount update cancelled. Current amount remains ${getWithdrawAmountUsdt()} USDT.`,
@@ -771,7 +775,7 @@ export async function handleAdminWithdrawAmountInput(ctx: Context, rawText: stri
 
   awaitingWithdrawAmountAdmins.delete(adminId);
   await ctx.reply(
-    `✅ অ্যাডজাস্ট উইথড্র অ্যামাউন্ট আপডেট হয়েছে! (Withdraw Amount Updated)\n\n` +
+    `✅ Withdraw Amount Updated!\n\n` +
     `• New Reward per Claim: ${res.amount} USDT (BEP-20)\n` +
     `• Persistence: ${res.persisted ? 'Saved to database (survives restarts)' : 'Saved in memory (DB degraded)'}`,
     KB.adminMenu,
@@ -791,7 +795,7 @@ function extractTelegramRetryAfterSec(err: unknown): number | null {
   if (typeof paramVal === 'number' && Number.isFinite(paramVal) && paramVal > 0) {
     return Math.ceil(paramVal);
   }
-  const msgMatch = String(e?.message ?? '').match(/retry after (\d+)/i);
+  const msgMatch = String(e?.message ?? '').match(RETRY_AFTER_RE);
   if (msgMatch) {
     const parsed = Number(msgMatch[1]);
     if (Number.isFinite(parsed) && parsed > 0) return parsed;
@@ -803,14 +807,7 @@ function isPermanentUnreachableChatError(err: unknown): boolean {
   const e = err as { response?: { error_code?: number }; message?: string };
   const code = e?.response?.error_code;
   const msg  = String(e?.message ?? err ?? '');
-  return (
-    code === 403 ||
-    /bot was blocked by the user|user is deactivated|chat not found|have no rights to send|USER_IS_BLOCKED|PEER_ID_INVALID/i.test(msg)
-  );
-}
-
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return code === 403 || PERMANENT_CHAT_ERR_RE.test(msg);
 }
 
 async function sendAnnouncementToUser(
@@ -856,7 +853,7 @@ async function runAnnouncementBroadcastWorker(
   rawMessage: string,
 ): Promise<void> {
   const startedAt = Date.now();
-  const announcementBody = `📢 অ্যানাউন্সমেন্ট\n\n${rawMessage}`;
+  const announcementBody = `📢 Announcement\n\n${rawMessage}`;
   let sentCount = 0;
   let blockedCount = 0;
   let failedCount = 0;
@@ -893,13 +890,13 @@ async function runAnnouncementBroadcastWorker(
     );
 
     const reportText = [
-      `✅ অ্যানাউন্সমেন্ট ব্রডকাস্ট সম্পন্ন!`,
+      `✅ Announcement Broadcast Completed!`,
       ``,
-      `• মোট টার্গেট ইউজার: ${recipients.length}`,
-      `• সফলভাবে পাঠানো হয়েছে: ${sentCount}`,
-      `• ব্লকড / ডিলিটেড / আনরিচেবল: ${blockedCount}`,
-      `• অন্যান্য এরর (ফেইল্ড): ${failedCount}`,
-      `• সময় লেগেছে: ${elapsedSec} সেকেন্ড`,
+      `• Total Targeted Users: ${recipients.length}`,
+      `• Delivered Successfully: ${sentCount}`,
+      `• Blocked / Deactivated / Unreachable: ${blockedCount}`,
+      `• Other Errors (Failed): ${failedCount}`,
+      `• Elapsed Time: ${elapsedSec}s`,
     ].join('\n');
 
     await telegram.sendMessage(adminChatId, reportText, KB.adminMenu).catch((err) => {
@@ -910,7 +907,7 @@ async function runAnnouncementBroadcastWorker(
     await telegram
       .sendMessage(
         adminChatId,
-        `⚠️ অ্যানাউন্সমেন্ট ব্রডকাস্ট চলাকালে একটি অপ্রত্যাশিত ত্রুটি ঘটেছে (পাঠানো হয়েছে: ${sentCount}/${recipients.length})।`,
+        `⚠️ An unexpected error occurred during the announcement broadcast (sent: ${sentCount}/${recipients.length}).`,
         KB.adminMenu,
       )
       .catch(() => {});
@@ -926,7 +923,7 @@ async function launchAnnouncementBroadcast(
 ): Promise<void> {
   if (announcementBroadcastRunning) {
     await ctx.reply(
-      '⏳ একটি অ্যানাউন্সমেন্ট ব্রডকাস্ট ইতিমধ্যেই চলছে। এটি শেষ হওয়া পর্যন্ত একটু অপেক্ষা করুন।',
+      '⏳ An announcement broadcast is already running. Please wait until it finishes.',
       KB.adminMenu,
     );
     return;
@@ -944,7 +941,7 @@ async function launchAnnouncementBroadcast(
   const recipients = allUserIds.filter((id) => !isAdminId(id));
   if (recipients.length === 0) {
     await ctx.reply(
-      'ℹ️ কোনো রেজিস্টার্ড সাধারণ ইউজার পাওয়া যায়নি। অ্যানাউন্সমেন্ট পাঠানো হয়নি।',
+      'ℹ️ No registered normal users were found. Announcement was not sent.',
       KB.adminMenu,
     );
     return;
@@ -954,10 +951,10 @@ async function launchAnnouncementBroadcast(
   const adminChatId = ctx.chat?.id ?? adminId;
 
   await ctx.reply(
-    `🚀 অ্যানাউন্সমেন্ট ব্রডকাস্ট শুরু হয়েছে!\n\n` +
-    `• মোট টার্গেট ইউজার: ${recipients.length} জন\n` +
-    `• স্ট্যাটাস: ব্যাকগ্রাউন্ডে পাঠানো হচ্ছে… (কোনো ইউজারের চলমান কাজ ব্যাহত হবে না)\n` +
-    `• সম্পূর্ণ রিপোর্ট শেষ হওয়া মাত্র এখানে জানানো হবে।`,
+    `🚀 Announcement broadcast started!\n\n` +
+    `• Total Targeted Users: ${recipients.length}\n` +
+    `• Status: Sending in the background… (active user operations will not be disrupted)\n` +
+    `• A full delivery report will be sent here as soon as it finishes.`,
     KB.adminMenu,
   );
 
@@ -966,7 +963,7 @@ async function launchAnnouncementBroadcast(
 }
 
 /**
- * /admin_announcement [message], /announcement [message], or "📢 অ্যানাউন্সমেন্ট" button —
+ * /admin_announcement [message], /announcement [message], or "📢 Announcement" button —
  * strictly restricted to configured ADMIN_ID(s).
  */
 export async function handleAdminAnnouncement(ctx: Context): Promise<void> {
@@ -980,7 +977,7 @@ export async function handleAdminAnnouncement(ctx: Context): Promise<void> {
   if (announcementBroadcastRunning) {
     await safeAnswerCb(ctx, 'Broadcast already running');
     await ctx.reply(
-      '⏳ একটি অ্যানাউন্সমেন্ট ব্রডকাস্ট ইতিমধ্যেই চলছে। এটি শেষ হওয়া পর্যন্ত একটু অপেক্ষা করুন।',
+      '⏳ An announcement broadcast is already running. Please wait until it finishes.',
       KB.adminMenu,
     );
     return;
@@ -988,13 +985,13 @@ export async function handleAdminAnnouncement(ctx: Context): Promise<void> {
 
   // Support optional inline message argument: `/admin_announcement <text>` or `/announcement <text>`
   const rawText = (ctx.message as { text?: string } | undefined)?.text?.trim() ?? '';
-  const argMatch = rawText.match(/^\/(?:admin_)?announcement(?:@\S+)?\s+([\s\S]+)$/i);
+  const argMatch = rawText.match(ANNOUNCEMENT_ARG_RE);
   if (argMatch && argMatch[1]?.trim()) {
     const inlineMsg = argMatch[1].trim();
     awaitingAnnouncementAdmins.delete(adminId);
     if (inlineMsg.length > TELEGRAM_MAX_LEN) {
       await ctx.reply(
-        `❌ মেসেজটি খুব বড় (${inlineMsg.length} অক্ষর)। সর্বোচ্চ ${TELEGRAM_MAX_LEN} অক্ষরের মধ্যে লিখে আবার চেষ্টা করুন।`,
+        `❌ Message is too long (${inlineMsg.length} characters). Please keep it within ${TELEGRAM_MAX_LEN} characters and try again.`,
         KB.adminMenu,
       );
       return;
@@ -1003,14 +1000,14 @@ export async function handleAdminAnnouncement(ctx: Context): Promise<void> {
     return;
   }
 
-  await safeAnswerCb(ctx, 'অ্যানাউন্সমেন্ট মেসেজ লিখুন');
+  await safeAnswerCb(ctx, 'Enter announcement message');
   awaitingAnnouncementAdmins.add(adminId);
 
   await ctx.reply(
-    `📢 অ্যানাউন্সমেন্ট (Broadcast Announcement)\n\n` +
-    `সব রেজিস্টার্ড ইউজারদের কাছে পাঠানোর জন্য আপনার অ্যানাউন্সমেন্ট মেসেজটি নিচে লিখে পাঠান।\n\n` +
-    `• মেসেজটি ব্যাকগ্রাউন্ডে পাঠানো হবে — ইউজারদের চলমান ওয়ালেট কানেকশন, সাইকেল বা পেআউট প্রম্পটে কোনো ব্যাঘাত ঘটবে না।\n` +
-    `• বাতিল করতে "${BTN.CANCEL}" অথবা "${BTN.HOME}" বাটনে চাপুন।`,
+    `📢 Broadcast Announcement\n\n` +
+    `Type and send the announcement message below to broadcast it to all registered users.\n\n` +
+    `• The broadcast runs in the background and will not interrupt active wallet connections, cycles, or payout prompts.\n` +
+    `• Tap "${BTN.CANCEL}" or "${BTN.HOME}" to cancel.`,
     KB.adminAnnouncementPrompt,
   );
 }
@@ -1026,15 +1023,15 @@ export async function handleAdminAnnouncementInput(ctx: Context, rawText: string
   }
 
   const trimmed = rawText.trim();
-  if (trimmed === BTN.CANCEL || /^(cancel|বাতিল)$/i.test(trimmed)) {
+  if (trimmed === BTN.CANCEL || CANCEL_WORD_RE.test(trimmed)) {
     awaitingAnnouncementAdmins.delete(adminId);
-    await ctx.reply('❌ অ্যানাউন্সমেন্ট বাতিল করা হয়েছে।', KB.adminMenu);
+    await ctx.reply('❌ Announcement cancelled.', KB.adminMenu);
     return true;
   }
 
   if (!trimmed) {
     await ctx.reply(
-      `❌ খালি মেসেজ পাঠানো যাবে না। অনুগ্রহ করে অ্যানাউন্সমেন্ট টেক্সট লিখে পাঠান অথবা "${BTN.CANCEL}" চাপুন।`,
+      `❌ Cannot send an empty message. Please type your announcement text or tap "${BTN.CANCEL}".`,
       KB.adminAnnouncementPrompt,
     );
     return true;
@@ -1042,7 +1039,7 @@ export async function handleAdminAnnouncementInput(ctx: Context, rawText: string
 
   if (trimmed.length > TELEGRAM_MAX_LEN) {
     await ctx.reply(
-      `❌ মেসেজটি খুব বড় (${trimmed.length} অক্ষর)। অনুগ্রহ করে সর্বোচ্চ ${TELEGRAM_MAX_LEN} অক্ষরের মধ্যে সংক্ষেপে পাঠান অথবা "${BTN.CANCEL}" চাপুন।`,
+      `❌ Message is too long (${trimmed.length} characters). Please shorten it to at most ${TELEGRAM_MAX_LEN} characters or tap "${BTN.CANCEL}".`,
       KB.adminAnnouncementPrompt,
     );
     return true;
@@ -1067,23 +1064,23 @@ function formatSlotPanelText(): string {
         : '🟢 RUNNING (Active for all users)';
 
   return [
-    `🎟️ স্লট সিস্টেম (Admin Slot Control)`,
+    `🎟️ Slot System (Admin Slot Control)`,
     ``,
-    `• বাকি স্লট (Remaining Slots): ${slots.remaining}`,
-    `• মোট কনফিগার্ড স্লট (Total Slots): ${slots.total} (ডিফল্ট: ${DEFAULT_SLOT_COUNT})`,
-    `• ব্যবহৃত স্লট (Used Slots): ${used}`,
-    `• স্লট শাটডাউন স্ট্যাটাস: ${slots.exhaustedShutdown ? '🔴 Slot End Active (0 remaining)' : '🟢 Normal'}`,
-    `• বট স্ট্যাটাস: ${botModeText}`,
+    `• Remaining Slots: ${slots.remaining}`,
+    `• Total Configured Slots: ${slots.total} (default: ${DEFAULT_SLOT_COUNT})`,
+    `• Used Slots: ${used}`,
+    `• Slot Shutdown Status: ${slots.exhaustedShutdown ? '🔴 Slot End Active (0 remaining)' : '🟢 Normal'}`,
+    `• Bot Status: ${botModeText}`,
     ``,
-    `📌 নিয়ম: প্রতিটি ফুল সাইকেল (COMPLETED) শেষ হওয়া মাত্রই অটোমেটিক ১টি স্লট কমবে। স্লট ০ হলে সব ইউজারকে নোটিফিকেশন পাঠিয়ে বট অটো শাটডাউন (Status-Only) হয়ে যাবে।`,
+    `📌 Rule: 1 slot is deducted automatically upon every completed full cycle (COMPLETED). When remaining slots reach 0, all users are automatically notified and the bot enters Status-Only shutdown mode.`,
     ``,
-    `⚡ কুইক কমান্ড: /admin_slots set 225 | /admin_slots add 50`,
-    `নতুন স্লট সেট/অ্যাড করার পর বট চালু করতে "${BTN.ADMIN_RESUME}" চাপুন।`,
+    `⚡ Quick Commands: /admin_slots set 225 | /admin_slots add 50`,
+    `After setting or adding new slots, tap "${BTN.ADMIN_RESUME}" to resume the bot.`,
   ].join('\n');
 }
 
 /**
- * /admin_slots [set <n> | add <n> | <n>], /slots, or "🎟️ স্লট সিস্টেম" button —
+ * /admin_slots [set <n> | add <n> | <n>], /slots, or "🎟️ Slot System" button —
  * strictly restricted to configured ADMIN_ID(s).
  */
 export async function handleAdminSlots(ctx: Context): Promise<void> {
@@ -1096,26 +1093,26 @@ export async function handleAdminSlots(ctx: Context): Promise<void> {
   awaitingSlotInputAdmins.delete(adminId);
 
   const rawText = (ctx.message as { text?: string } | undefined)?.text?.trim() ?? '';
-  const argMatch = rawText.match(/^\/(?:admin_)?slots(?:@\S+)?\s+(.+)$/i);
+  const argMatch = rawText.match(SLOTS_ARG_RE);
   if (argMatch && argMatch[1]) {
     const arg = argMatch[1].trim();
-    const addMatch = arg.match(/^(?:add\s+\+?|\+)(\d+)$/i);
-    const setMatch = arg.match(/^(?:set\s+)?(\d+)$/i);
+    const addMatch = arg.match(SLOTS_ADD_RE);
+    const setMatch = arg.match(SLOTS_SET_RE);
 
     if (addMatch) {
       const delta = Number.parseInt(addMatch[1], 10);
       if (!Number.isSafeInteger(delta) || delta <= 0 || delta > MAX_SLOT_INPUT) {
-        await ctx.reply(`❌ স্লট অ্যাড করার জন্য 1 থেকে ${MAX_SLOT_INPUT} এর মধ্যে পূর্ণসংখ্যা দিন।`, KB.adminSlots);
+        await ctx.reply(`❌ Please enter a whole number between 1 and ${MAX_SLOT_INPUT} to add slots.`, KB.adminSlots);
         return;
       }
       const res = await addSlotCount(delta);
       const needsResume = isBotPaused() || isSlotExhaustedShutdown();
       await ctx.reply(
-        `✅ +${delta}টি নতুন স্লট যুক্ত হয়েছে!\n\n` +
+        `✅ Added +${delta} new slots!\n\n` +
         `• Remaining Slots: ${res.remaining}\n` +
         `• Total Slots: ${res.total}\n` +
         `• Persistence: ${res.persisted ? 'Saved to database (survives restarts)' : 'Saved in memory (DB degraded)'}\n` +
-        (needsResume ? `\n▶️ বটটি বর্তমানে বন্ধ/শাটডাউন আছে। ইউজারদের জন্য আবার চালু করতে "${BTN.ADMIN_RESUME}" (/admin_start) চাপুন।` : ''),
+        (needsResume ? `\n▶️ The bot is currently paused/shut down. Tap "${BTN.ADMIN_RESUME}" (/admin_start) to re-enable it for users.` : ''),
         KB.adminSlots,
       );
       return;
@@ -1124,20 +1121,20 @@ export async function handleAdminSlots(ctx: Context): Promise<void> {
     if (setMatch) {
       const target = Number.parseInt(setMatch[1], 10);
       if (!Number.isSafeInteger(target) || target < 0 || target > MAX_SLOT_INPUT) {
-        await ctx.reply(`❌ স্লট সেট করার জন্য 0 থেকে ${MAX_SLOT_INPUT} এর মধ্যে পূর্ণসংখ্যা দিন।`, KB.adminSlots);
+        await ctx.reply(`❌ Please enter a whole number between 0 and ${MAX_SLOT_INPUT} to set slots.`, KB.adminSlots);
         return;
       }
       const res = await setSlotCount(target);
       const needsResume = res.remaining > 0 && (isBotPaused() || isSlotExhaustedShutdown());
       await ctx.reply(
-        `✅ স্লট সংখ্যা আপডেট করা হয়েছে!\n\n` +
+        `✅ Slot count updated!\n\n` +
         `• Remaining Slots: ${res.remaining}\n` +
         `• Total Slots: ${res.total}\n` +
         `• Persistence: ${res.persisted ? 'Saved to database (survives restarts)' : 'Saved in memory (DB degraded)'}\n` +
         (res.remaining === 0
-          ? `\n🔴 স্লট ০ হওয়ায় বটটি Status-Only শাটডাউন মোডে রাখা হয়েছে।`
+          ? `\n🔴 Slots are 0, so the bot has been placed in Status-Only shutdown mode.`
           : needsResume
-            ? `\n▶️ বটটি বর্তমানে বন্ধ/শাটডাউন আছে। ইউজারদের জন্য আবার চালু করতে "${BTN.ADMIN_RESUME}" (/admin_start) চাপুন।`
+            ? `\n▶️ The bot is currently paused/shut down. Tap "${BTN.ADMIN_RESUME}" (/admin_start) to re-enable it for users.`
             : ''),
         KB.adminSlots,
       );
@@ -1145,7 +1142,7 @@ export async function handleAdminSlots(ctx: Context): Promise<void> {
     }
 
     await ctx.reply(
-      `❌ ভুল ফরম্যাট! উদাহরণ:\n• /admin_slots set 225\n• /admin_slots add 50`,
+      `❌ Invalid format! Examples:\n• /admin_slots set 225\n• /admin_slots add 50`,
       KB.adminSlots,
     );
     return;
@@ -1167,9 +1164,9 @@ export async function handleAdminSlotsSetPrompt(ctx: Context): Promise<void> {
 
   const slots = getSlotState();
   await ctx.reply(
-    `✏️ স্লট সেট করুন (Set Total & Remaining Slots)\n\n` +
-    `• বর্তমান বাকি স্লট: ${slots.remaining} / ${slots.total}\n\n` +
-    `নতুন স্লট সংখ্যা লিখে পাঠান (যেমন: 225, 100, 50) অথবা বাতিল করতে "${BTN.CANCEL}" / "${BTN.HOME}" চাপুন।`,
+    `✏️ Set Total & Remaining Slots\n\n` +
+    `• Current Remaining Slots: ${slots.remaining} / ${slots.total}\n\n` +
+    `Enter the new slot count (e.g. 225, 100, 50) or tap "${BTN.CANCEL}" / "${BTN.HOME}" to abort.`,
     KB.adminSlotsPrompt,
   );
 }
@@ -1186,9 +1183,9 @@ export async function handleAdminSlotsAddPrompt(ctx: Context): Promise<void> {
 
   const slots = getSlotState();
   await ctx.reply(
-    `➕ স্লট অ্যাড করুন (Add Additional Slots)\n\n` +
-    `• বর্তমান বাকি স্লট: ${slots.remaining} / ${slots.total}\n\n` +
-    `কতটি নতুন স্লট যোগ করতে চান তা লিখে পাঠান (যেমন: 50, 100, 225) অথবা বাতিল করতে "${BTN.CANCEL}" / "${BTN.HOME}" চাপুন।`,
+    `➕ Add Additional Slots\n\n` +
+    `• Current Remaining Slots: ${slots.remaining} / ${slots.total}\n\n` +
+    `Enter how many additional slots you want to add (e.g. 50, 100, 225) or tap "${BTN.CANCEL}" / "${BTN.HOME}" to abort.`,
     KB.adminSlotsPrompt,
   );
 }
@@ -1205,16 +1202,16 @@ export async function handleAdminSlotInput(ctx: Context, rawText: string): Promi
   if (!mode) return false;
 
   const trimmed = rawText.trim();
-  if (trimmed === BTN.CANCEL || /^(cancel|বাতিল)$/i.test(trimmed)) {
+  if (trimmed === BTN.CANCEL || CANCEL_WORD_RE.test(trimmed)) {
     awaitingSlotInputAdmins.delete(adminId);
-    await ctx.reply(`❌ স্লট আপডেট বাতিল করা হয়েছে।\n\n${formatSlotPanelText()}`, KB.adminSlots);
+    await ctx.reply(`❌ Slot update cancelled.\n\n${formatSlotPanelText()}`, KB.adminSlots);
     return true;
   }
 
   const normalized = mode === 'add' ? trimmed.replace(/^\+\s*/, '') : trimmed;
-  if (!/^\d+$/.test(normalized)) {
+  if (!DIGITS_ONLY_RE.test(normalized)) {
     await ctx.reply(
-      `❌ অবৈধ সংখ্যা! অনুগ্রহ করে শুধুমাত্র একটি পূর্ণসংখ্যা লিখুন (যেমন: ${mode === 'add' ? '50' : '225'}) অথবা "${BTN.CANCEL}" চাপুন।`,
+      `❌ Invalid number! Please enter a valid whole number (e.g. ${mode === 'add' ? '50' : '225'}) or tap "${BTN.CANCEL}".`,
       KB.adminSlotsPrompt,
     );
     return true;
@@ -1224,7 +1221,7 @@ export async function handleAdminSlotInput(ctx: Context, rawText: string): Promi
   if (mode === 'add') {
     if (!Number.isSafeInteger(num) || num <= 0 || num > MAX_SLOT_INPUT) {
       await ctx.reply(
-        `❌ অ্যাড করার সংখ্যা অবশ্যই 1 থেকে ${MAX_SLOT_INPUT} এর মধ্যে হতে হবে। আবার লিখুন অথবা "${BTN.CANCEL}" চাপুন।`,
+        `❌ The number of slots to add must be between 1 and ${MAX_SLOT_INPUT}. Try again or tap "${BTN.CANCEL}".`,
         KB.adminSlotsPrompt,
       );
       return true;
@@ -1233,11 +1230,11 @@ export async function handleAdminSlotInput(ctx: Context, rawText: string): Promi
     const res = await addSlotCount(num);
     const needsResume = isBotPaused() || isSlotExhaustedShutdown();
     await ctx.reply(
-      `✅ +${num}টি নতুন স্লট যুক্ত হয়েছে!\n\n` +
+      `✅ Added +${num} new slots!\n\n` +
       `• Remaining Slots: ${res.remaining}\n` +
       `• Total Slots: ${res.total}\n` +
       `• Persistence: ${res.persisted ? 'Saved to database (survives restarts)' : 'Saved in memory (DB degraded)'}\n` +
-      (needsResume ? `\n▶️ বটটি বর্তমানে বন্ধ/শাটডাউন আছে। ইউজারদের জন্য আবার চালু করতে "${BTN.ADMIN_RESUME}" (/admin_start) চাপুন।` : ''),
+      (needsResume ? `\n▶️ The bot is currently paused/shut down. Tap "${BTN.ADMIN_RESUME}" (/admin_start) to re-enable it for users.` : ''),
       KB.adminSlots,
     );
     return true;
@@ -1245,7 +1242,7 @@ export async function handleAdminSlotInput(ctx: Context, rawText: string): Promi
 
   if (!Number.isSafeInteger(num) || num < 0 || num > MAX_SLOT_INPUT) {
     await ctx.reply(
-      `❌ স্লট সংখ্যা অবশ্যই 0 থেকে ${MAX_SLOT_INPUT} এর মধ্যে হতে হবে। আবার লিখুন অথবা "${BTN.CANCEL}" চাপুন।`,
+      `❌ The slot count must be between 0 and ${MAX_SLOT_INPUT}. Try again or tap "${BTN.CANCEL}".`,
       KB.adminSlotsPrompt,
     );
     return true;
@@ -1255,14 +1252,14 @@ export async function handleAdminSlotInput(ctx: Context, rawText: string): Promi
   const res = await setSlotCount(num);
   const needsResume = res.remaining > 0 && (isBotPaused() || isSlotExhaustedShutdown());
   await ctx.reply(
-    `✅ স্লট সংখ্যা ${res.remaining} এ সেট করা হয়েছে!\n\n` +
+    `✅ Slot count set to ${res.remaining}!\n\n` +
     `• Remaining Slots: ${res.remaining}\n` +
     `• Total Slots: ${res.total}\n` +
     `• Persistence: ${res.persisted ? 'Saved to database (survives restarts)' : 'Saved in memory (DB degraded)'}\n` +
     (res.remaining === 0
-      ? `\n🔴 স্লট ০ হওয়ায় বটটি Status-Only শাটডাউন মোডে রাখা হয়েছে।`
+      ? `\n🔴 Slots are 0, so the bot has been placed in Status-Only shutdown mode.`
       : needsResume
-        ? `\n▶️ বটটি বর্তমানে বন্ধ/শাটডাউন আছে। ইউজারদের জন্য আবার চালু করতে "${BTN.ADMIN_RESUME}" (/admin_start) চাপুন।`
+        ? `\n▶️ The bot is currently paused/shut down. Tap "${BTN.ADMIN_RESUME}" (/admin_start) to re-enable it for users.`
         : ''),
     KB.adminSlots,
   );
@@ -1272,7 +1269,7 @@ export async function handleAdminSlotInput(ctx: Context, rawText: string): Promi
 /**
  * Automatic, non-blocking background broadcast triggered strictly once when
  * `remaining_slots` reaches `0` upon a full-cycle completion (`COMPLETED`).
- * Sends the exact required Bangla notice to all registered non-admin users with
+ * Sends the Slot-End notice to all registered non-admin users with
  * gentle pacing & 429 retry handling, and alerts all admins durably.
  */
 export function triggerSlotExhaustedBroadcast(telegram: Telegram): void {
@@ -1324,18 +1321,18 @@ export function triggerSlotExhaustedBroadcast(telegram: Telegram): void {
     const stamp = Date.now();
 
     const adminHtml = [
-      `<b>🔴 Slot End — অটোমেটিক বট শাটডাউন চালু হয়েছে!</b>`,
+      `<b>🔴 Slot End — Automatic Bot Shutdown Activated!</b>`,
       ``,
       `• Remaining Slots: <b>${slots.remaining}</b> / ${slots.total}`,
-      `• Bot Mode: <b>Status-Only Shutdown</b> (নতুন কানেক্ট/মিন্ট/কাজ বন্ধ; শুধু My Status চালু)`,
+      `• Bot Mode: <b>Status-Only Shutdown</b> (new connections/mints/executions blocked; only My Status remains open)`,
       ``,
       `<b>📢 Auto-Broadcast Summary:</b>`,
       `• Message: <i>${SLOT_EXHAUSTED_BROADCAST_MESSAGE}</i>`,
       `• Targeted: ${totalRecipients} | Sent: ${sentCount} | Blocked: ${blockedCount} | Failed: ${failedCount} (${elapsedSec}s)`,
       ``,
-      `<b>🛠️ পরবর্তী করণীয়:</b>`,
-      `1. <code>/admin_slots</code> (বা "🎟️ স্লট সিস্টেম") থেকে নতুন স্লট অ্যাড/সেট করুন।`,
-      `2. <code>/admin_start</code> (বা "✅ Resume / Start Bot") চেপে বট পুনরায় চালু করুন।`,
+      `<b>🛠️ Next Steps:</b>`,
+      `1. Add or set new slots from <code>/admin_slots</code> (or "${BTN.ADMIN_SLOTS}").`,
+      `2. Run <code>/admin_start</code> (or tap "${BTN.ADMIN_RESUME}") to resume the bot.`,
     ].join('\n');
 
     const adminPlain =

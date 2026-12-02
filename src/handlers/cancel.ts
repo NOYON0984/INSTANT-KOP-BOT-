@@ -5,21 +5,12 @@ import { Context } from 'telegraf';
 import { cancelUser } from '../db.js';
 import { clearSession } from '../wallet.js';
 import { isUserLocked, requestCancelExecution, clearPendingPreview } from '../executor.js';
-import { clearPendingPayout } from './execute.js';
+import { promptPendingPayoutChoice } from './execute.js';
 import { isAdminId } from '../config.js';
 import { KB } from '../keyboards.js';
 import { logger } from '../logger.js';
 import { invalidateUserStartCache } from '../startCache.js';
-
-// FIX #12: answerCbQuery is only valid when there is an active callback query.
-// When cancel is triggered via free-text NL routing, there is no callbackQuery.
-async function safeAnswerCb(ctx: Context, text?: string): Promise<void> {
-  try {
-    if (ctx.callbackQuery) await ctx.answerCbQuery(text);
-  } catch {
-    // not a callback context — ignore
-  }
-}
+import { safeAnswerCb } from './utils.js';
 
 export async function handleCancel(ctx: Context): Promise<void> {
   const userId = ctx.from?.id;
@@ -31,26 +22,27 @@ export async function handleCancel(ctx: Context): Promise<void> {
     return;
   }
 
+  const wasRunning = isUserLocked(userId);
+  if (!wasRunning && (await promptPendingPayoutChoice(ctx, userId, { resetToChoice: true }))) {
+    await safeAnswerCb(ctx, 'Please choose a payment option');
+    return;
+  }
+
   await safeAnswerCb(ctx, 'Cancelling…');
 
   clearPendingPreview(userId);
-  clearPendingPayout(userId);
-  const wasRunning = isUserLocked(userId);
   if (wasRunning) {
     requestCancelExecution(userId);
   }
 
-  try {
-    await cancelUser(userId);
-  } catch (err) {
-    logger.error({ err, userId }, 'handleCancel: DB cancel failed (continuing session cleanup)');
-  }
-
-  try {
-    await clearSession(userId);
-  } catch (err) {
-    logger.error({ err, userId }, 'handleCancel: clearSession failed');
-  }
+  await Promise.all([
+    cancelUser(userId).catch((err) => {
+      logger.error({ err, userId }, 'handleCancel: DB cancel failed (continuing session cleanup)');
+    }),
+    clearSession(userId).catch((err) => {
+      logger.error({ err, userId }, 'handleCancel: clearSession failed');
+    }),
+  ]);
   invalidateUserStartCache(userId);
 
   const msg = wasRunning

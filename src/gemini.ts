@@ -71,9 +71,11 @@ NEVER reveal or mention internal website URLs, platform domain names, source sit
 Be concise, friendly, and security-conscious.
 Always respond in the same language the user writes in.`;
 
+const GEMINI_RATE_LIMIT_RE = /429|RESOURCE_EXHAUSTED|quota|rate.?limit/i;
+
 function isGeminiRateLimitError(err: unknown): boolean {
   const msg = String((err as Error)?.message ?? err ?? '');
-  return /429|RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(msg);
+  return GEMINI_RATE_LIMIT_RE.test(msg);
 }
 
 /**
@@ -211,11 +213,11 @@ export function formatFastExecutionSummary(data: ExecutionSummaryInput): string 
     const isSkipped =
       data.skippedToAgentWallet === true || data.payoutMode === 'AGENT_WALLET_SKIPPED';
     const modeLabel = isSkipped
-      ? 'Agent Wallet (স্কিপ করা হয়েছে / Skipped to Agent Wallet)'
-      : 'Custom BEP-20 Wallet (সাবমিট করা BEP-20 ওয়ালেট)';
+      ? 'Agent Wallet (Direct to Connected Agent Wallet)'
+      : 'Custom BEP-20 USDT Wallet';
     lines.push(
       ``,
-      `💸 পেমেন্ট ওয়ালেট ও রিওয়ার্ড (Payment & Reward):`,
+      `💸 Payment & Reward:`,
       `• Address (BEP-20): ${data.payoutWalletAddress}`,
       `• Mode: ${modeLabel}`,
     );
@@ -223,14 +225,14 @@ export function formatFastExecutionSummary(data: ExecutionSummaryInput): string 
       lines.push(`• Reward Amount: ${data.rewardClaimAmountUsdt} USDT (BEP-20)`);
     }
     if (data.rewardClaimStatus === 'PAID') {
-      lines.push(`• Payment Status: ✅ অটো পেমেন্ট সম্পন্ন (Auto-Paid Successfully)`);
+      lines.push(`• Payment Status: ✅ Auto-Paid Successfully`);
       if (data.rewardClaimTxHash) {
         lines.push(`• Payout TX Hash: ${data.rewardClaimTxHash}`);
       }
     } else if (data.rewardClaimStatus === 'MANUAL_REVIEW') {
-      lines.push(`• Payment Status: ⚠️ ম্যানুয়াল পেমেন্ট রিভিউতে পাঠানো হয়েছে (Sent for Manual Payment Review)`);
+      lines.push(`• Payment Status: ⚠️ Sent for Manual Payment Review`);
     } else if (data.rewardClaimStatus === 'FAILED_SYSTEM') {
-      lines.push(`• Payment Status: ⏳ অটো পেমেন্ট সাময়িকভাবে পেন্ডিং (Pending System Recovery)`);
+      lines.push(`• Payment Status: ⏳ Pending System Recovery`);
     }
   }
 

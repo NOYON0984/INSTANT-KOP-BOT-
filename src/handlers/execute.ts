@@ -6,9 +6,9 @@ import { Context } from 'telegraf';
 import type { ReplyKeyboardMarkup } from 'telegraf/types';
 import { ethers } from 'ethers';
 import {
+  isSessionConnected,
   isSessionConnectedDb,
   getSession,
-  clearSession,
   executeAdminUsdtTransfer,
 } from '../wallet.js';
 import {
@@ -36,7 +36,6 @@ import {
   safeUpdateUser,
   hasCompletedCycleForAgent,
   updateExecutionPayout,
-  resetUserWalletBinding,
   getPendingPayoutExecution,
   getWithdrawAmountUsdt,
   setEmergencyShutdown,
@@ -52,10 +51,17 @@ import {
   enqueueAndDeliverAdminNotifications,
 } from '../notifications.js';
 import { triggerSlotExhaustedBroadcast, SLOT_EXHAUSTED_BROADCAST_MESSAGE } from './admin.js';
-import { KB } from '../keyboards.js';
+import { BTN, KB } from '../keyboards.js';
 import { config, isAdminId } from '../config.js';
 import { logger } from '../logger.js';
-import { invalidateUserStartCache } from '../startCache.js';
+import {
+  safeAnswerCb,
+  truncateForTelegram,
+  escapeHtml,
+  disconnectAndResetUserWallet,
+} from './utils.js';
+
+export { escapeHtml };
 
 const ADMIN_EXEC_BLOCKED_MSG =
   '🛡️ Admin Role Isolation: Admin accounts cannot run regular user tasks, mint cycles, or reward claims.\n\n' +
@@ -71,22 +77,7 @@ async function guardNonAdminUser(ctx: Context): Promise<boolean> {
   return true;
 }
 
-const TELEGRAM_SAFE_MAX_LEN = 3900;
-const BEP20_ADDRESS_REGEX   = /^0x[a-fA-F0-9]{40}$/;
-
-function truncateForTelegram(text: string): string {
-  if (text.length <= TELEGRAM_SAFE_MAX_LEN) return text;
-  return `${text.slice(0, TELEGRAM_SAFE_MAX_LEN - 16)}\n…(truncated)`;
-}
-
-/** Escapes HTML special characters for safe Telegram `parse_mode: 'HTML'` messages. */
-export function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+const BEP20_ADDRESS_REGEX = /^0x[a-fA-F0-9]{40}$/;
 
 /**
  * Strictly validates a BEP-20 (BSC / EVM) wallet address (`/^0x[a-fA-F0-9]{40}$/`),
@@ -102,10 +93,6 @@ export function validateBep20Address(raw: string): string | null {
   } catch {
     return null;
   }
-}
-
-async function safeAnswerCb(ctx: Context, text?: string): Promise<void> {
-  try { if (ctx.callbackQuery) await ctx.answerCbQuery(text); } catch { /* ok */ }
 }
 
 /**
@@ -153,10 +140,15 @@ async function safeReplaceAndSend(
   }
 }
 
-// ─── Pre-Summary BEP-20 Payout Wallet & Claim Your Reward State ──────────────
+// ─── Post-Cycle Two-Button Payment Choice & Auto-Payout State ────────────────
+
+export type PendingPayoutStage =
+  | 'awaiting_choice'
+  | 'awaiting_bep20_address'
+  | 'awaiting_claim';
 
 interface PendingPayoutState {
-  stage: 'awaiting_wallet' | 'awaiting_claim';
+  stage: PendingPayoutStage;
   userId: number;
   chatId: number;
   statusMessageId: number;
@@ -192,12 +184,12 @@ export function isAwaitingPayoutWallet(userId: number): boolean {
  */
 export async function hasPendingPayoutOrClaim(
   userId: number,
-): Promise<'awaiting_wallet' | 'awaiting_claim' | null> {
+): Promise<PendingPayoutStage | null> {
   const inMem = pendingPayouts.get(userId);
   if (inMem) return inMem.stage;
   const dbPending = await getPendingPayoutExecution(userId);
   if (!dbPending) return null;
-  return dbPending.step === 'awaiting_claim' ? 'awaiting_claim' : 'awaiting_wallet';
+  return dbPending.step === 'awaiting_claim' ? 'awaiting_claim' : 'awaiting_choice';
 }
 
 export function clearPendingPayout(userId: number): void {
@@ -205,8 +197,56 @@ export function clearPendingPayout(userId: number): void {
 }
 
 /**
+ * Re-displays the active payment prompt for a user with an unpaid completed cycle
+ * so tapping `🏠 Main Menu` or typing `cancel` never loses an earned payout.
+ * Returns `true` if a pending payout was active and re-prompted.
+ */
+export async function promptPendingPayoutChoice(
+  ctx: Context,
+  userId: number,
+  opts?: { resetToChoice?: boolean },
+): Promise<boolean> {
+  if (claimInFlightUsers.has(userId)) {
+    await ctx.reply('⏳ Your payment is currently being processed. Please wait a few seconds.');
+    return true;
+  }
+
+  const state = await recoverPendingPayoutState(ctx, userId);
+  if (!state) return false;
+
+  const amt = getWithdrawAmountUsdt();
+  if (opts?.resetToChoice && state.stage === 'awaiting_bep20_address') {
+    state.stage = 'awaiting_choice';
+    pendingPayouts.set(userId, state);
+  }
+
+  if (state.stage === 'awaiting_claim' && state.selectedPayoutWallet && state.selectedPayoutMode) {
+    await ctx.reply(
+      buildClaimRewardPromptText({
+        payoutWalletAddress: state.selectedPayoutWallet,
+        payoutMode: state.selectedPayoutMode,
+        amountUsdt: amt,
+      }),
+      KB.claimReward(amt),
+    );
+    return true;
+  }
+
+  if (state.stage === 'awaiting_bep20_address') {
+    await ctx.reply(buildBep20AddressPrompt(amt), KB.payoutBep20Input);
+    return true;
+  }
+
+  await ctx.reply(
+    buildPayoutChoicePrompt(state.result.walletAddress, amt),
+    KB.payoutChoice,
+  );
+  return true;
+}
+
+/**
  * Recovers a user's `PendingPayoutState` from PostgreSQL if the bot restarted while
- * the user was on the pre-summary Bangla payout wallet prompt OR the "Claim Your Reward" button.
+ * the user was on the payment choice prompt, BEP-20 address input, or a pending reward claim.
  */
 async function recoverPendingPayoutState(ctx: Context, userId: number): Promise<PendingPayoutState | null> {
   const inMem = pendingPayouts.get(userId);
@@ -232,7 +272,7 @@ async function recoverPendingPayoutState(ctx: Context, userId: number): Promise<
         : undefined;
 
   const recovered: PendingPayoutState = {
-    stage: isClaimStage ? 'awaiting_claim' : 'awaiting_wallet',
+    stage: isClaimStage ? 'awaiting_claim' : 'awaiting_choice',
     userId,
     chatId: ctx.chat?.id ?? userId,
     statusMessageId: ctx.callbackQuery?.message?.message_id ?? 0,
@@ -282,40 +322,51 @@ function buildClaimRewardPromptText(opts: {
 }): string {
   const modeText =
     opts.payoutMode === 'AGENT_WALLET_SKIPPED'
-      ? 'Agent Wallet (স্কিপ করা হয়েছে)'
-      : 'Custom BEP-20 Wallet (সাবমিট করা ওয়ালেট)';
+      ? 'Agent Wallet (Direct to Connected Agent Wallet)'
+      : 'Custom BEP-20 USDT Wallet';
   return [
     `🎁 Claim Your Reward (BEP-20 USDT)`,
     ``,
-    `✅ আপনার পেমেন্ট ওয়ালেট সেট করা হয়েছে:`,
+    `✅ Your payout wallet is set:`,
     `• Payout Wallet (BEP-20): ${opts.payoutWalletAddress}`,
     `• Mode: ${modeText}`,
     ``,
-    `💵 রিওয়ার্ড অ্যামাউন্ট (Reward Amount): ${opts.amountUsdt} USDT`,
+    `💵 Reward Amount: ${opts.amountUsdt} USDT`,
     `🪙 Token: BEP-20 USDT (BSC)`,
     ``,
-    `অটো পেমেন্ট পেতে নিচের "🎁 Claim Your Reward" বাটনে ক্লিক করুন।`,
+    `Tap "🎁 Claim Your Reward" below to receive your automatic payout.`,
   ].join('\n');
 }
 
-function buildPayoutPromptBangla(agentWalletAddress: string): string {
+function buildPayoutChoicePrompt(agentWalletAddress: string, amountUsdt: string): string {
   return [
-    `✅ আপনার JAGER ফুল সাইকেলের সব ধাপ সফলভাবে সম্পন্ন হয়েছে!`,
+    `✅ All steps of your full cycle are complete!`,
     ``,
-    `💳 আপনি কোন ওয়ালেট অ্যাড্রেসে পেমেন্ট নিতে চান?`,
-    `অনুগ্রহ করে নিচে আপনার BEP-20 (BSC) ওয়ালেট অ্যাড্রেসটি (0x...) পেস্ট করে পাঠান, অথবা নিচের "স্কিপ" বাটনে ক্লিক করুন।`,
+    `💵 Reward Amount: ${amountUsdt} USDT (BEP-20)`,
+    `💳 Connected Agent Wallet: ${agentWalletAddress}`,
     ``,
-    `📌 নোট: আপনি যদি স্কিপ (Skip) করেন, তাহলে আপনার কানেক্ট করা এজেন্ট ওয়ালেটে (Agent Wallet) পেমেন্ট করা হবে:`,
-    `${agentWalletAddress}`,
+    `Where would you like to receive your payment? Choose one of the two options below:`,
+    `• "${BTN.PAYOUT_BEP20}" — Enter your own BEP-20 USDT wallet address`,
+    `• "${BTN.PAYOUT_AGENT_WALLET}" — Receive payment directly in your connected Agent Wallet`,
   ].join('\n');
 }
 
-function buildInvalidBep20ReplyBangla(): string {
+function buildBep20AddressPrompt(amountUsdt: string): string {
   return [
-    `❌ অবৈধ ওয়ালেট অ্যাড্রেস!`,
+    `💳 Enter Your BEP-20 USDT Wallet Address`,
     ``,
-    `শুধুমাত্র বৈধ BEP-20 (BSC) ওয়ালেট অ্যাড্রেস (0x... দিয়ে শুরু, মোট ৪২ অক্ষরের হেক্স অ্যাড্রেস) গ্রহণযোগ্য।`,
-    `অনুগ্রহ করে একটি সঠিক BEP-20 অ্যাড্রেস পেস্ট করুন অথবা নিচের স্কিপ (Skip) বাটনে ক্লিক করে আপনার এজেন্ট ওয়ালেটে পেমেন্ট নিন।`,
+    `Please paste and send your valid BEP-20 (BSC) USDT wallet address below (starts with 0x, 42 characters) to receive ${amountUsdt} USDT.`,
+    ``,
+    `Or tap "${BTN.PAYOUT_AGENT_WALLET}" below to receive payment directly in your connected Agent Wallet.`,
+  ].join('\n');
+}
+
+function buildInvalidBep20Reply(): string {
+  return [
+    `❌ Invalid wallet address!`,
+    ``,
+    `Only a valid BEP-20 (BSC) wallet address (starting with 0x, 42 hex characters total) is accepted.`,
+    `Please paste a valid BEP-20 USDT address, or tap "${BTN.PAYOUT_AGENT_WALLET}" below to receive payment in your connected Agent Wallet.`,
   ].join('\n');
 }
 
@@ -338,9 +389,9 @@ export async function handleCompleteProcess(ctx: Context): Promise<void> {
 
   const awaitingPayout = await recoverPendingPayoutState(ctx, userId);
   if (awaitingPayout) {
+    const amt = getWithdrawAmountUsdt();
     if (awaitingPayout.stage === 'awaiting_claim' && awaitingPayout.selectedPayoutWallet && awaitingPayout.selectedPayoutMode) {
-      const amt = getWithdrawAmountUsdt();
-      await safeAnswerCb(ctx, 'রিওয়ার্ড ক্লেইম করুন');
+      await safeAnswerCb(ctx, 'Please claim your reward');
       await ctx.reply(
         buildClaimRewardPromptText({
           payoutWalletAddress: awaitingPayout.selectedPayoutWallet,
@@ -351,8 +402,16 @@ export async function handleCompleteProcess(ctx: Context): Promise<void> {
       );
       return;
     }
-    await safeAnswerCb(ctx, 'পেমেন্ট ওয়ালেট দিন বা স্কিপ করুন');
-    await ctx.reply(buildPayoutPromptBangla(awaitingPayout.result.walletAddress), KB.payoutWalletPrompt);
+    if (awaitingPayout.stage === 'awaiting_bep20_address') {
+      await safeAnswerCb(ctx, 'Please enter your BEP-20 USDT address');
+      await ctx.reply(buildBep20AddressPrompt(amt), KB.payoutBep20Input);
+      return;
+    }
+    await safeAnswerCb(ctx, 'Please choose a payment option');
+    await ctx.reply(
+      buildPayoutChoicePrompt(awaitingPayout.result.walletAddress, amt),
+      KB.payoutChoice,
+    );
     return;
   }
 
@@ -388,10 +447,8 @@ export async function handleCompleteProcess(ctx: Context): Promise<void> {
       { userId, mintContract: ADDR.MINT_CONTRACT, matchedBy: completedCheck.matchedBy, knownAgentId, address: address ?? null },
       'Blocked Complete All Process: Agent ID / Wallet already completed JAGER full cycle',
     );
-    // Auto-signout completed wallet so user can immediately connect a different .ai wallet
-    try { await clearSession(userId); } catch { /* ignore */ }
-    try { await resetUserWalletBinding(userId); } catch { /* ignore */ }
-    invalidateUserStartCache(userId);
+    // Auto-signout completed wallet concurrently so user can immediately connect a different .ai wallet
+    await disconnectAndResetUserWallet(userId);
     await ctx.reply(
       `${ALREADY_COMPLETED_MESSAGE}\n\n` +
       `🔄 This completed wallet has been signed out automatically. Tap "🔗 Connect Your Binance Wallet" to connect another eligible .ai wallet.`,
@@ -411,9 +468,7 @@ export async function handleCompleteProcess(ctx: Context): Promise<void> {
 
     if (!previewRes.ok) {
       if (previewRes.alreadyCompleted) {
-        try { await clearSession(userId); } catch { /* ignore */ }
-        try { await resetUserWalletBinding(userId); } catch { /* ignore */ }
-        invalidateUserStartCache(userId);
+        await disconnectAndResetUserWallet(userId);
         await safeUpdateUser(userId, { current_step: 'completed' });
         await safeReplaceAndSend(
           ctx,
@@ -426,9 +481,7 @@ export async function handleCompleteProcess(ctx: Context): Promise<void> {
       }
 
       if (previewRes.notEligible) {
-        try { await clearSession(userId); } catch { /* ignore */ }
-        try { await resetUserWalletBinding(userId); } catch { /* ignore */ }
-        invalidateUserStartCache(userId);
+        await disconnectAndResetUserWallet(userId);
       }
 
       await safeUpdateUser(userId, { current_step: previewRes.isSessionExpired ? 'connecting' : 'failed' });
@@ -549,11 +602,11 @@ export async function handleConfirmExecuteCycle(ctx: Context): Promise<void> {
           triggerSlotExhaustedBroadcast(ctx.telegram);
         }
 
-        // 1. Mark user as awaiting payout wallet & send a FRESH Bangla prompt message
+        // 1. Mark user as awaiting payment choice & send a FRESH two-button prompt message
         //    (fresh message triggers a real Telegram notification so user sees it immediately,
         //    while also updating the progress message cleanly).
         const payoutState: PendingPayoutState = {
-          stage: 'awaiting_wallet',
+          stage: 'awaiting_choice',
           userId,
           chatId,
           statusMessageId: messageId,
@@ -570,12 +623,13 @@ export async function handleConfirmExecuteCycle(ctx: Context): Promise<void> {
         pendingPayouts.set(userId, payoutState);
 
         const slotEndedNow = slotRes.justExhausted || isSlotExhaustedShutdown();
+        const rewardAmt = getWithdrawAmountUsdt();
         const promptText = slotEndedNow
-          ? `✅ আপনার ফুল সাইকেলের সব ধাপ সফলভাবে সম্পন্ন হয়েছে এবং রেকর্ড সংরক্ষিত হয়েছে!\n\n` +
+          ? `✅ All steps of your full cycle have been completed and your record has been saved!\n\n` +
             `⛔ ${SLOT_EXHAUSTED_BROADCAST_MESSAGE}\n\n` +
-            `📊 আপনি "📊 My Status & Jobs" থেকে আপনার সম্পন্ন করা কাজের বিস্তারিত দেখতে পারবেন। পরবর্তী স্লট চালু হলেই আপনার পেআউট/ক্লেইম সম্পন্ন করতে পারবেন।`
-          : buildPayoutPromptBangla(result.walletAddress);
-        const promptKeyboard = slotEndedNow ? KB.shutdownStatusOnly : KB.payoutWalletPrompt;
+            `📊 You can view your completed work details anytime from "${BTN.MY_JOBS}". Once the next slot opens, you will be able to complete your payout.`
+          : buildPayoutChoicePrompt(result.walletAddress, rewardAmt);
+        const promptKeyboard = slotEndedNow ? KB.shutdownStatusOnly : KB.payoutChoice;
 
         await Promise.all([
           safeUpdateUser(userId, { current_step: 'awaiting_payout_wallet' }),
@@ -591,7 +645,7 @@ export async function handleConfirmExecuteCycle(ctx: Context): Promise<void> {
               truncateForTelegram(result.summary),
             )
             .catch(() => {}),
-          // Send a brand-new Bangla payout wallet prompt (or clean Slot-End Status-Only notice on final slot)
+          // Send a brand-new two-button payment choice prompt (or clean Slot-End Status-Only notice on final slot)
           ctx.telegram
             .sendMessage(chatId, promptText, {
               reply_markup: promptKeyboard.reply_markup,
@@ -639,55 +693,95 @@ export async function handleConfirmExecuteCycle(ctx: Context): Promise<void> {
     });
 }
 
-// ─── Pre-Summary BEP-20 Payout & Claim Your Reward Handlers ──────────────────
+// ─── Post-Cycle Two-Button Payment Choice & Auto-Payout Handlers ─────────────
 
 /**
- * Triggered when user clicks `⏭️ স্কিপ (এজেন্ট ওয়ালেটে পেমেন্ট)`.
- * Saves payout to the user's connected Agent Wallet (`AGENT_WALLET_SKIPPED`)
- * and presents the "🎁 Claim Your Reward (USDT)" step BEFORE final summary.
+ * Option 1: Triggered when user taps `Get Payment in Bep20 USDT address`.
+ * Prompts the user to paste/send their valid BEP-20 USDT address (`0x...`),
+ * after which payment is processed immediately to that address.
  */
-export async function handleSkipPayoutWallet(ctx: Context): Promise<void> {
+export async function handleChooseBep20Payout(ctx: Context): Promise<void> {
   const userId = ctx.from?.id;
   if (!userId) return;
   if (!(await guardNonAdminUser(ctx))) return;
 
-  const state = await recoverPendingPayoutState(ctx, userId);
-  if (!state) {
-    await safeAnswerCb(ctx, 'ইতিমধ্যে সম্পন্ন হয়েছে');
+  if (claimInFlightUsers.has(userId)) {
+    await safeAnswerCb(ctx, 'Processing your payment…');
     return;
   }
 
-  if (state.stage === 'awaiting_claim' && state.selectedPayoutWallet && state.selectedPayoutMode) {
-    const amt = getWithdrawAmountUsdt();
-    await safeAnswerCb(ctx, 'এখন Claim Your Reward বাটনে ক্লিক করুন');
+  const state = await recoverPendingPayoutState(ctx, userId);
+  if (!state) {
+    await safeAnswerCb(ctx, 'No pending payout');
     await ctx.reply(
-      buildClaimRewardPromptText({
-        payoutWalletAddress: state.selectedPayoutWallet,
-        payoutMode: state.selectedPayoutMode,
-        amountUsdt: amt,
-      }),
-      KB.claimReward(amt),
+      'ℹ️ There is no pending payout for your account right now.',
+      isSessionConnected(userId) ? KB.postExecution : KB.start,
     );
     return;
   }
 
-  await safeAnswerCb(ctx, 'এজেন্ট ওয়ালেট সিলেক্ট করা হয়েছে');
-  await presentClaimRewardStep(ctx, state, state.result.walletAddress, 'AGENT_WALLET_SKIPPED');
+  state.stage = 'awaiting_bep20_address';
+  pendingPayouts.set(userId, state);
+
+  const amountUsdt = getWithdrawAmountUsdt();
+  await safeAnswerCb(ctx, 'Enter your BEP-20 USDT address');
+  await ctx.reply(buildBep20AddressPrompt(amountUsdt), KB.payoutBep20Input);
 }
 
 /**
- * Called at the very top of `handleMessage` before Gemini intent routing.
- * Returns `true` if this user is currently awaiting a payout wallet address
- * OR awaiting the "Claim Your Reward" click (consuming the message cleanly).
+ * Option 2: Triggered when user taps `Get Payment in Agent wallet`.
+ * Immediately processes and sends payment directly to the user's connected
+ * Agent Wallet that just completed the cycle, with no address paste needed.
+ */
+export async function handleChooseAgentWalletPayout(ctx: Context): Promise<void> {
+  const userId = ctx.from?.id;
+  if (!userId) return;
+  if (!(await guardNonAdminUser(ctx))) return;
+
+  if (claimInFlightUsers.has(userId)) {
+    await safeAnswerCb(ctx, 'Processing your payment…');
+    return;
+  }
+
+  const state = await recoverPendingPayoutState(ctx, userId);
+  if (!state) {
+    await safeAnswerCb(ctx, 'No pending payout');
+    await ctx.reply(
+      'ℹ️ There is no pending payout for your account right now.',
+      isSessionConnected(userId) ? KB.postExecution : KB.start,
+    );
+    return;
+  }
+
+  await safeAnswerCb(ctx, 'Processing payment to your Agent Wallet…');
+  await processRewardClaimPayout(ctx, state, state.result.walletAddress, 'AGENT_WALLET_SKIPPED');
+}
+
+/**
+ * Legacy callback compatibility alias for older Telegram buttons.
+ */
+export async function handleSkipPayoutWallet(ctx: Context): Promise<void> {
+  return handleChooseAgentWalletPayout(ctx);
+}
+
+/**
+ * Called in `handleMessage` before Gemini intent routing.
+ * Returns `true` if this user has a pending payment choice, BEP-20 address input,
+ * or legacy reward claim (consuming the message cleanly).
  */
 export async function handlePayoutWalletInput(ctx: Context, rawText: string): Promise<boolean> {
   const userId = ctx.from?.id;
   if (!userId) return false;
 
+  if (claimInFlightUsers.has(userId)) {
+    await ctx.reply('⏳ Your payment is currently being processed. Please wait a few seconds.');
+    return true;
+  }
+
   const state = await recoverPendingPayoutState(ctx, userId);
   if (!state) return false;
 
-  // If wallet is already selected, remind user to tap the Claim Your Reward button
+  // Legacy DB recovery stage: prompt to tap Claim Your Reward
   if (state.stage === 'awaiting_claim' && state.selectedPayoutWallet && state.selectedPayoutMode) {
     const amt = getWithdrawAmountUsdt();
     await ctx.reply(
@@ -701,77 +795,31 @@ export async function handlePayoutWalletInput(ctx: Context, rawText: string): Pr
     return true;
   }
 
-  const trimmed = rawText.trim();
-
-  // Allow typing "skip" or "স্কিপ" as an alias for the Skip button
-  if (/^(skip|স্কিপ)$/i.test(trimmed)) {
-    await presentClaimRewardStep(ctx, state, state.result.walletAddress, 'AGENT_WALLET_SKIPPED');
+  // Waiting for user to choose between the two payment buttons first
+  if (state.stage === 'awaiting_choice') {
+    const amt = getWithdrawAmountUsdt();
+    await ctx.reply(
+      buildPayoutChoicePrompt(state.result.walletAddress, amt),
+      KB.payoutChoice,
+    );
     return true;
   }
 
-  // Strict BEP-20 (BSC / EVM) address validation
+  // Stage === 'awaiting_bep20_address': validate BEP-20 address and immediately pay
+  const trimmed = rawText.trim();
   const validatedAddress = validateBep20Address(trimmed);
   if (!validatedAddress) {
-    await ctx.reply(buildInvalidBep20ReplyBangla(), KB.payoutWalletPrompt);
+    await ctx.reply(buildInvalidBep20Reply(), KB.payoutBep20Input);
     return true;
   }
 
-  await presentClaimRewardStep(ctx, state, validatedAddress, 'CUSTOM_BEP20');
+  await processRewardClaimPayout(ctx, state, validatedAddress, 'CUSTOM_BEP20');
   return true;
 }
 
 /**
- * Persists the chosen BEP-20 payout address & mode and displays the
- * "🎁 Claim Your Reward ($X.XX USDT)" confirmation button before auto-payment & final summary.
- */
-async function presentClaimRewardStep(
-  ctx: Context,
-  state: PendingPayoutState,
-  payoutWalletAddress: string,
-  payoutMode: PayoutMode,
-): Promise<void> {
-  const r = state.result;
-  const amountUsdt = getWithdrawAmountUsdt();
-
-  state.stage = 'awaiting_claim';
-  state.selectedPayoutWallet = payoutWalletAddress;
-  state.selectedPayoutMode = payoutMode;
-  pendingPayouts.set(state.userId, state);
-
-  await Promise.all([
-    updateExecutionPayout(r.executionId, payoutWalletAddress, payoutMode, {
-      telegramUserId: state.userId,
-      walletAddress: r.walletAddress,
-      sellTxHash: r.sellTxHash,
-    }),
-    safeUpdateUser(state.userId, { current_step: 'awaiting_claim' }),
-  ]);
-
-  const claimPromptText = buildClaimRewardPromptText({
-    payoutWalletAddress,
-    payoutMode,
-    amountUsdt,
-  });
-
-  const sent = await ctx.reply(claimPromptText, KB.claimReward(amountUsdt));
-  state.claimMessageId = sent.message_id;
-}
-
-/**
- * Triggered when user clicks `🎁 Claim Your Reward ($X.XX USDT)`:
- *   1. Enforces strict anti-abuse lock: same Agent ID or same Agent Wallet can NEVER
- *      be claimed/paid more than once (while allowing unlimited distinct Agent IDs per BEP-20 wallet).
- *   2. Runs strict on-chain + account-state referral verification confirming the Agent ID / Wallet
- *      worked under our hardcoded referrer (`noyonislam.ai` / `0x85377229b28515432cCF1e1c4999BB71C9AdBE11`).
- *      - On mismatch/failure → blocks auto-payout, tells user in Bangla manual payment requested,
- *        sends fast final summary, and alerts admins titled **`রিভিউ টু পেমেন্ট`**.
- *   3. Checks Admin Agent Wallet health & executes real BEP-20 USDT (`0x55d398...`) transfer on BSC:
- *      - On Admin Agent Wallet disconnect / expired session / low USDT / low BNB / transfer failure →
- *        tells user *"অটো পেমেন্ট সিস্টেম একটু ঝামেলা হয়েছে, ১০ মিনিট অপেক্ষা করুন।"*, activates
- *        Emergency Auto-Shutdown (*"কিছু যান্ত্রিক ত্রুটির কারণে সমস্যা হচ্ছে, বটটা আপডেট হচ্ছে।"*),
- *        and sends urgent strict alert to admins!
- *      - On success → marks `reward_claims` PAID, delivers fast final summary to user, and sends
- *        guaranteed HTML admin alert with copyable `<code>0x...</code>`, USDT claimed, and PAID status!
+ * Triggered for legacy/recovered `🎁 Claim Your Reward ($X.XX USDT)` buttons.
+ * Delegates straight into `processRewardClaimPayout`.
  */
 export async function handleClaimReward(ctx: Context): Promise<void> {
   const userId = ctx.from?.id;
@@ -779,22 +827,60 @@ export async function handleClaimReward(ctx: Context): Promise<void> {
   if (!(await guardNonAdminUser(ctx))) return;
 
   if (claimInFlightUsers.has(userId)) {
-    await safeAnswerCb(ctx, 'আপনার রিওয়ার্ড প্রসেস হচ্ছে…');
+    await safeAnswerCb(ctx, 'Processing your reward…');
     return;
   }
 
   const state = await recoverPendingPayoutState(ctx, userId);
   if (!state || !state.selectedPayoutWallet || !state.selectedPayoutMode) {
-    await safeAnswerCb(ctx, 'ইতিমধ্যে ক্লেইম করা হয়েছে');
+    await safeAnswerCb(ctx, 'Already claimed');
+    return;
+  }
+
+  await safeAnswerCb(ctx, 'Verifying and processing payout…');
+  await processRewardClaimPayout(
+    ctx,
+    state,
+    state.selectedPayoutWallet,
+    state.selectedPayoutMode,
+  );
+}
+
+/**
+ * Shared auto-payout execution pipeline used by BOTH:
+ *   - `Get Payment in Bep20 USDT address` (right after valid BEP-20 address submission)
+ *   - `Get Payment in Agent wallet` (immediately to connected Agent Wallet)
+ *   - Legacy recovered `Claim Your Reward` button taps
+ *
+ * Security & Reliability Guarantees:
+ *   1. Persists `payout_wallet_address` + `payout_mode` (`CUSTOM_BEP20` or `AGENT_WALLET_SKIPPED`)
+ *      and `current_step = 'awaiting_claim'` so emergency recovery preserves the user's choice.
+ *   2. Enforces strict anti-abuse lock: same Agent ID or same Agent Wallet can NEVER
+ *      be claimed/paid more than once (while allowing unlimited distinct Agent IDs per BEP-20 wallet).
+ *   3. Runs strict on-chain + account-state referral verification confirming the Agent ID / Wallet
+ *      worked under our hardcoded referrer (`noyonislam.ai` / `0x85377229b28515432cCF1e1c4999BB71C9AdBE11`).
+ *      - On mismatch/failure -> blocks auto-payout, notifies user that manual payment review was
+ *        requested, sends final summary, and alerts admins titled **`Manual Payment Review`**.
+ *   4. Checks Admin Agent Wallet health & executes real BEP-20 USDT (`0x55d398...`) transfer on BSC:
+ *      - On Admin Agent Wallet disconnect / expired session / low USDT / low BNB / transfer failure ->
+ *        informs user to wait 10 minutes, activates Emergency Auto-Shutdown, and sends urgent alert to admins.
+ *      - On success -> marks `reward_claims` PAID, delivers final summary to user, and sends
+ *        guaranteed HTML admin alert with copyable `<code>0x...</code>`, USDT amount, and PAID status.
+ */
+async function processRewardClaimPayout(
+  ctx: Context,
+  state: PendingPayoutState,
+  payoutWalletAddress: string,
+  payoutMode: PayoutMode,
+): Promise<void> {
+  const userId = state.userId;
+  if (claimInFlightUsers.has(userId)) {
     return;
   }
 
   claimInFlightUsers.add(userId);
-  await safeAnswerCb(ctx, 'রিওয়ার্ড যাচাই ও পেমেন্ট প্রসেস হচ্ছে…');
 
   const r = state.result;
-  const payoutWalletAddress = state.selectedPayoutWallet;
-  const payoutMode = state.selectedPayoutMode;
   const skippedToAgentWallet = payoutMode === 'AGENT_WALLET_SKIPPED';
   const amountUsdt = getWithdrawAmountUsdt();
   let processingMsgId = 0;
@@ -805,6 +891,21 @@ export async function handleClaimReward(ctx: Context): Promise<void> {
   let txBroadcasted = false;
 
   try {
+    // 0. Persist selected payout destination & mode cleanly before verification/transfer
+    state.stage = 'awaiting_claim';
+    state.selectedPayoutWallet = payoutWalletAddress;
+    state.selectedPayoutMode = payoutMode;
+    pendingPayouts.set(userId, state);
+
+    await Promise.all([
+      updateExecutionPayout(r.executionId, payoutWalletAddress, payoutMode, {
+        telegramUserId: userId,
+        walletAddress: r.walletAddress,
+        sellTxHash: r.sellTxHash,
+      }),
+      safeUpdateUser(userId, { current_step: 'awaiting_claim' }),
+    ]);
+
     // 1. Strict Anti-Abuse Lock: check & atomically reserve (per Agent ID & per Agent Wallet ONLY)
     const priorClaim = await hasClaimedRewardForAgent({
       agentIdName: r.agentId,
@@ -814,8 +915,8 @@ export async function handleClaimReward(ctx: Context): Promise<void> {
       pendingPayouts.delete(userId);
       await safeUpdateUser(userId, { current_step: 'completed' });
       const dupMsg =
-        `⛔ এই Agent ID (${r.agentId}) / Agent Wallet এর জন্য ইতিমধ্যেই রিওয়ার্ড ক্লেইম/পেমেন্ট সম্পন্ন হয়েছে।\n` +
-        `(একই Agent ID বা Agent Wallet দিয়ে একাধিকবার রিওয়ার্ড ক্লেইম করা যাবে না। নতুন .ai Agent ID কানেক্ট করে কাজ করলে আবার পেমেন্ট পাবেন।)`;
+        `⛔ A reward claim/payout has already been completed for this Agent ID (${r.agentId}) / Agent Wallet.\n` +
+        `(The same Agent ID or Agent Wallet cannot claim rewards more than once. Connect a new eligible .ai Agent ID to earn again.)`;
       await ctx.reply(dupMsg, KB.postExecution);
       return;
     }
@@ -834,7 +935,7 @@ export async function handleClaimReward(ctx: Context): Promise<void> {
       pendingPayouts.delete(userId);
       await safeUpdateUser(userId, { current_step: 'completed' });
       const blockedMsg =
-        `⛔ এই Agent ID (${r.agentId}) / Agent Wallet এর রিওয়ার্ড ক্লেইম ইতিমধ্যেই লক/সম্পন্ন হয়েছে।`;
+        `⛔ Reward claim for this Agent ID (${r.agentId}) / Agent Wallet is already locked or completed.`;
       await ctx.reply(blockedMsg, KB.postExecution);
       return;
     }
@@ -842,12 +943,15 @@ export async function handleClaimReward(ctx: Context): Promise<void> {
     claimId = reservation.claimId;
     lockReserved = true;
 
+    const destinationLabel = skippedToAgentWallet
+      ? `your connected Agent Wallet (${payoutWalletAddress})`
+      : `your BEP-20 USDT address (${payoutWalletAddress})`;
     const procMsg = await ctx.reply(
-      `🔍 আপনার রেফারেল যাচাই এবং ${amountUsdt} USDT (BEP-20) অটো পেমেন্ট প্রসেস হচ্ছে… অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করুন।`,
+      `🔍 Verifying referral and processing your ${amountUsdt} USDT (BEP-20) automatic payment to ${destinationLabel}… Please wait a few seconds.`,
     );
     processingMsgId = procMsg.message_id;
 
-    // 2. Strict On-Chain & Account-State Referral Verification (both custom BEP-20 & skipped Agent Wallet)
+    // 2. Strict On-Chain & Account-State Referral Verification (both custom BEP-20 & Agent Wallet)
     const refCheck = await verifyAgentReferrerOnChain({
       agentWalletAddress: r.walletAddress,
       agentIdName: r.agentId,
@@ -866,7 +970,7 @@ export async function handleClaimReward(ctx: Context): Promise<void> {
           payoutMode,
           failReason,
         },
-        'Strict referral verification FAILED — blocking auto-payout and routing to Manual Review (রিভিউ টু পেমেন্ট)',
+        'Strict referral verification FAILED — blocking auto-payout and routing to Manual Payment Review',
       );
 
       pendingPayouts.delete(userId);
@@ -913,8 +1017,8 @@ export async function handleClaimReward(ctx: Context): Promise<void> {
       });
 
       const userNotice =
-        `⚠️ আপনার ক্লেইম / রেফারেল ভেরিফিকেশনে একটি সমস্যা দেখা দিয়েছে।\n` +
-        `আপনার পেমেন্টটি ম্যানুয়াল পেমেন্টের (Manual Payment) জন্য অ্যাডমিনের কাছে পাঠানো হয়েছে। অ্যাডমিন যাচাই করে আপনাকে পেমেন্ট করে দেবেন।\n\n` +
+        `⚠️ An issue occurred during claim / referral verification.\n` +
+        `Your payout has been sent to the administrator for Manual Payment Review. The admin will verify and send your payment manually.\n\n` +
         `${finalSummary}`;
 
       await Promise.all([
@@ -1000,7 +1104,7 @@ export async function handleClaimReward(ctx: Context): Promise<void> {
         });
 
         const timeoutNotice =
-          `⚠️ আপনার পেমেন্ট ট্রানজেকশনটি ব্লকচেইনে পাঠানো হয়েছে, কিন্তু কনফার্মেশন ভেরিফিকেশনে দেরি হচ্ছে। আপনার পেমেন্টটি ম্যানুয়াল রিভিউর জন্য অ্যাডমিনের কাছে পাঠানো হয়েছে।\n\n` +
+          `⚠️ Your payment transaction was broadcast to the blockchain, but confirmation verification is delayed. Your payout has been routed to the administrator for Manual Payment Review.\n\n` +
           `${finalSummary}`;
 
         await Promise.all([
@@ -1031,7 +1135,7 @@ export async function handleClaimReward(ctx: Context): Promise<void> {
       const cancelledJobs = cancelAllNonAdminExecutions();
       await setEmergencyShutdown(true, `[${transferRes.failureCode}] ${transferRes.reason}`);
 
-      const userTroubleMsg = '⚠️ অটো পেমেন্ট সিস্টেম একটু ঝামেলা হয়েছে, ১০ মিনিট অপেক্ষা করুন।';
+      const userTroubleMsg = '⚠️ The auto-payment system encountered a temporary issue. Please wait 10 minutes.';
       await Promise.all([
         safeReplaceAndSend(ctx, state.chatId, processingMsgId, userTroubleMsg, KB.homeOnly.reply_markup),
         notifyAdminEmergencyShutdown(ctx, state, {
@@ -1106,7 +1210,7 @@ export async function handleClaimReward(ctx: Context): Promise<void> {
     ]);
   } catch (err) {
     const errMsg = (err as Error)?.message ?? String(err);
-    logger.error({ err: errMsg, userId, lockReserved, claimFinalized, txBroadcasted }, 'Unexpected error in handleClaimReward');
+    logger.error({ err: errMsg, userId, lockReserved, claimFinalized, txBroadcasted }, 'Unexpected error in processRewardClaimPayout');
 
     // Never leak a PROCESSING lock if an unexpected exception occurs before broadcast
     if (lockReserved && !claimFinalized && !txBroadcasted) {
@@ -1124,7 +1228,7 @@ export async function handleClaimReward(ctx: Context): Promise<void> {
       ctx,
       state.chatId,
       processingMsgId,
-      '⚠️ অটো পেমেন্ট সিস্টেম একটু ঝামেলা হয়েছে, ১০ মিনিট অপেক্ষা করুন।',
+      '⚠️ The auto-payment system encountered a temporary issue. Please wait 10 minutes.',
       KB.homeOnly.reply_markup,
     );
   } finally {
@@ -1153,7 +1257,7 @@ export function buildAdminCompletionImmediateHtmlMessage(opts: {
     `<b>🤖 Agent ID:</b> <code>${escapeHtml(result.agentId)}</code>`,
     `<b>💳 Connected Agent Wallet (tap to copy):</b>`,
     `<code>${escapeHtml(result.walletAddress)}</code>`,
-    `<b>⏳ Payout Wallet Status:</b> Awaiting user BEP-20 address or Skip (follow-up alert will arrive automatically)`,
+    `<b>⏳ Payout Wallet Status:</b> Awaiting user payment choice (BEP-20 USDT address or Agent Wallet; follow-up alert will arrive automatically)`,
     ``,
     `<b>📊 Cycle Summary:</b>`,
     ...(result.livePriceUsdt ? [`• Live Price Used: ${escapeHtml(result.livePriceUsdt)} USDT / share`] : []),
@@ -1196,7 +1300,7 @@ async function notifyAdminCompletionImmediate(
     `User: ${state.userDisplayName}${state.username ? ` (@${state.username})` : ''} (ID: ${state.userId})\n` +
     `Agent ID: ${r.agentId}\n` +
     `Agent Wallet: ${r.walletAddress}\n` +
-    `Payout Wallet Status: Awaiting user BEP-20 address or Skip\n` +
+    `Payout Wallet Status: Awaiting user payment choice (BEP-20 USDT address or Agent Wallet)\n` +
     `Mint: ${r.mintCostUsdt} USDT | Sell: ${r.sellUsdt} USDT | Net: ${r.netLossOrFeeUsdt} USDT\n` +
     `Claim Attempts: ${r.claimAttempts}/${CLAIM_MAX_ATTEMPTS}\n` +
     `TXs: approve=${r.approveTxHash} | mint=${r.mintTxHash} | sell=${r.sellTxHash} | revoke=${r.revokeTxHash} | claim=${r.claimTxHash}`;
@@ -1283,13 +1387,13 @@ export function buildAdminPayoutHtmlMessage(opts: {
   } = opts;
   const userTag = username ? `${escapeHtml(userDisplayName)} (@${escapeHtml(username)})` : escapeHtml(userDisplayName);
   const modeDisplay = skippedToAgentWallet
-    ? '⏭️ Skipped → Agent Wallet (<code>AGENT_WALLET_SKIPPED</code>)'
+    ? '💼 Agent Wallet (<code>AGENT_WALLET_SKIPPED</code>)'
     : '✅ Custom BEP-20 Submitted (<code>CUSTOM_BEP20</code>)';
   const statusDisplay =
     claimStatus === 'PAID'
       ? '✅ <b>SUCCEEDED (BEP-20 USDT Auto-Paid)</b>'
       : claimStatus === 'MANUAL_REVIEW'
-        ? '⚠️ <b>রিভিউ টু পেমেন্ট (Manual Review)</b>'
+        ? '⚠️ <b>Manual Payment Review Required</b>'
         : '❌ <b>FAILED (Auto-Payment System Error)</b>';
 
   const lines = [
@@ -1331,8 +1435,8 @@ export function buildAdminPayoutHtmlMessage(opts: {
 }
 
 /**
- * Formats an HTML-safe admin notification titled **`রিভিউ টু পেমেন্ট`**
- * when strict referral verification fails for a user's Claim Your Reward request.
+ * Formats an HTML-safe admin notification titled **`Manual Payment Review Required`**
+ * when strict referral verification fails for a user's payout request.
  */
 export function buildAdminManualReviewHtmlMessage(opts: {
   userId: number;
@@ -1358,11 +1462,11 @@ export function buildAdminManualReviewHtmlMessage(opts: {
   } = opts;
   const userTag = username ? `${escapeHtml(userDisplayName)} (@${escapeHtml(username)})` : escapeHtml(userDisplayName);
   const modeDisplay = skippedToAgentWallet
-    ? '⏭️ Skipped → Agent Wallet (<code>AGENT_WALLET_SKIPPED</code>)'
+    ? '💼 Agent Wallet (<code>AGENT_WALLET_SKIPPED</code>)'
     : '✅ Custom BEP-20 Submitted (<code>CUSTOM_BEP20</code>)';
 
   const lines = [
-    `<b>🚨 রিভিউ টু পেমেন্ট (Manual Payment Review Required)</b>`,
+    `<b>🚨 Manual Payment Review Required</b>`,
     ``,
     `<b>⚠️ Reason:</b> Referral verification under <code>${escapeHtml(REFERRER_NAME)}</code> failed:`,
     `<code>${escapeHtml(failureReason)}</code>`,
@@ -1376,7 +1480,7 @@ export function buildAdminManualReviewHtmlMessage(opts: {
     `<b>📋 Payout Address (BEP-20 — tap to copy):</b>`,
     `<code>${escapeHtml(payoutWalletAddress)}</code>`,
     `<b>💵 Requested Reward Amount:</b> <b>${escapeHtml(amountUsdt)} USDT</b> (BEP-20)`,
-    `<b>📌 Claim / Payment Status:</b> ⚠️ Blocked Auto-Pay → <b>রিভিউ টু পেমেন্ট</b>`,
+    `<b>📌 Claim / Payment Status:</b> ⚠️ Blocked Auto-Pay → <b>Manual Payment Review</b>`,
     ``,
     `<b>📊 Cycle Summary:</b>`,
     `• Mint Cost: ${escapeHtml(result.mintCostUsdt)} USDT | Sell: ${escapeHtml(result.sellUsdt)} USDT`,
@@ -1419,10 +1523,10 @@ export function buildAdminEmergencyShutdownHtmlMessage(opts: {
     : 'Unknown';
 
   const lines = [
-    `<b>⚠️ জরুরি সতর্কতা — অটো পেমেন্ট / বট অটো-শাটডাউন</b>`,
+    `<b>⚠️ Urgent Alert — Auto-Payment / Bot Auto-Shutdown</b>`,
     ``,
     `<b>🚨 BOT AUTO-SHUTDOWN ACTIVATED (User operations locked!)</b>`,
-    `All normal users now see: <i>"কিছু যান্ত্রিক ত্রুটির কারণে সমস্যা হচ্ছে, বটটা আপডেট হচ্ছে।"</i>`,
+    `All normal users now see: <i>"Due to a temporary technical issue, the bot is currently being updated."</i>`,
     ``,
     `<b>❌ Failure Code:</b> <code>${escapeHtml(opts.failureCode)}</code>`,
     `<b>❌ Exact Failure Reason:</b> ${escapeHtml(opts.failureReason)}`,
@@ -1548,13 +1652,13 @@ async function notifyAdminManualReview(
   });
 
   const plainFallback =
-    `🚨 রিভিউ টু পেমেন্ট (Manual Payment Review Required)\n\n` +
+    `🚨 Manual Payment Review Required\n\n` +
     `Reason: ${opts.failureReason}\n` +
     `User: ${state.userDisplayName}${state.username ? ` (@${state.username})` : ''} (ID: ${state.userId})\n` +
     `Agent ID: ${r.agentId}\n` +
     `Agent Wallet: ${r.walletAddress}\n` +
     `Payout Wallet (BEP-20): ${opts.payoutWalletAddress} (${opts.payoutMode})\n` +
-    `Requested Reward: ${opts.amountUsdt} USDT | Status: রিভিউ টু পেমেন্ট`;
+    `Requested Reward: ${opts.amountUsdt} USDT | Status: Manual Payment Review`;
 
   const anchor = r.executionId != null ? `exec_${r.executionId}` : `run_${r.runId}`;
 
@@ -1570,7 +1674,7 @@ async function notifyAdminManualReview(
         plainMessage: plainFallback,
         payload: {
           event: 'MANUAL_REVIEW_REQUIRED',
-          title: 'রিভিউ টু পেমেন্ট',
+          title: 'Manual Payment Review Required',
           telegramUserId: state.userId,
           agentId: r.agentId,
           agentWalletAddress: r.walletAddress,
@@ -1611,7 +1715,7 @@ async function notifyAdminEmergencyShutdown(
   });
 
   const plainFallback =
-    `⚠️ জরুরি সতর্কতা — অটো পেমেন্ট / বট অটো-শাটডাউন\n\n` +
+    `⚠️ Urgent Alert — Auto-Payment / Bot Auto-Shutdown\n\n` +
     `Failure [${opts.failureCode}]: ${opts.failureReason}\n` +
     `Admin Wallet: ${opts.adminWalletAddress ?? 'NOT CONNECTED'}\n` +
     `Affected User: ${state.userDisplayName} (ID: ${state.userId}) | Agent ID: ${r.agentId}\n` +

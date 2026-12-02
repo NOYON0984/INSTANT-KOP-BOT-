@@ -1,7 +1,7 @@
 // src/keyboards.ts
 // Telegram bottom Reply / Menu Keyboard definitions — one place for all button labels & layouts.
 // Uses context-specific persistent Reply Keyboards (`Markup.keyboard(...).resize().persistent()`)
-// with a consistent Home / Main Menu button (`🏠 মূল মেনু`) on every screen/state.
+// with a consistent Home / Main Menu button (`🏠 Main Menu`) on every screen/state.
 
 import { Markup } from 'telegraf';
 
@@ -9,30 +9,31 @@ import { Markup } from 'telegraf';
 
 export const BTN = {
   // Global Home / Main Menu button (present on every screen/state)
-  HOME: '🏠 মূল মেনু',
+  HOME: '🏠 Main Menu',
 
   // Normal User buttons
-  CONNECT_WALLET:   '🔗 Connect Your Binance Wallet',
-  SWITCH_WALLET:    '🔄 Connect New Wallet (Next .ai ID)',
-  COMPLETE_PROCESS: '🚀 Complete All Process',
-  CONFIRM_EXECUTE:  '✅ Confirm & Execute Full Cycle',
-  CANCEL_PREVIEW:   '❌ Cancel Preview',
-  SKIP_PAYOUT:      '⏭️ স্কিপ (এজেন্ট ওয়ালেটে পেমেন্ট)',
+  CONNECT_WALLET:      '🔗 Connect Your Binance Wallet',
+  SWITCH_WALLET:       '🔄 Connect New Wallet (Next .ai ID)',
+  COMPLETE_PROCESS:    '🚀 Complete All Process',
+  CONFIRM_EXECUTE:     '✅ Confirm & Execute Full Cycle',
+  CANCEL_PREVIEW:      '❌ Cancel Preview',
+  PAYOUT_BEP20:        'Get Payment in Bep20 USDT address',
+  PAYOUT_AGENT_WALLET: 'Get Payment in Agent wallet',
   CLAIM_REWARD_PREFIX: '🎁 Claim Your Reward',
-  MY_JOBS:          '📊 My Status & Jobs',
-  CANCEL:           '❌ Cancel',
-  CANCEL_JOB:       '❌ Cancel Job',
+  MY_JOBS:             '📊 My Status & Jobs',
+  CANCEL:              '❌ Cancel',
+  CANCEL_JOB:          '❌ Cancel Job',
 
   // Admin-only buttons
   ADMIN_OVERVIEW:          '🛡️ Admin Dashboard',
-  ADMIN_MINT_INFO:         'ℹ️ মিন্ট ইনফো',
+  ADMIN_MINT_INFO:         'ℹ️ Mint Info',
   ADMIN_COMPLETED:         '🏆 Completed Agent IDs',
   ADMIN_INCOMPLETE:        '⚠️ Incomplete / Connected',
   ADMIN_USERS:             '👥 All Users',
-  ADMIN_ANNOUNCEMENT:      '📢 অ্যানাউন্সমেন্ট',
-  ADMIN_SLOTS:             '🎟️ স্লট সিস্টেম',
-  ADMIN_SLOTS_SET:         '✏️ স্লট সেট করুন',
-  ADMIN_SLOTS_ADD:         '➕ স্লট অ্যাড করুন',
+  ADMIN_ANNOUNCEMENT:      '📢 Announcement',
+  ADMIN_SLOTS:             '🎟️ Slot System',
+  ADMIN_SLOTS_SET:         '✏️ Set Slots',
+  ADMIN_SLOTS_ADD:         '➕ Add Slots',
   ADMIN_CONNECT_WALLET:    '💼 Connect Admin Wallet',
   ADMIN_DISCONNECT_WALLET: '🔌 Disconnect Admin Wallet',
   ADMIN_ADJUST_WITHDRAW:   '💵 Adjust Withdraw Amount',
@@ -46,13 +47,12 @@ export function claimRewardButtonLabel(amountUsdt: string): string {
   return `${BTN.CLAIM_REWARD_PREFIX} (${amountUsdt} USDT)`;
 }
 
+const CLAIM_REWARD_BTN_RE = /^🎁 Claim Your Reward\s*\([^)]+\)$/;
+
 /** Matches any dynamic `🎁 Claim Your Reward (<amount> USDT)` button tap. */
 export function isClaimRewardButtonText(text: string): boolean {
   const trimmed = text.trim();
-  return (
-    trimmed === BTN.CLAIM_REWARD_PREFIX ||
-    /^🎁 Claim Your Reward\s*\([^)]+\)$/.test(trimmed)
-  );
+  return trimmed === BTN.CLAIM_REWARD_PREFIX || CLAIM_REWARD_BTN_RE.test(trimmed);
 }
 
 function menu(rows: string[][]) {
@@ -99,13 +99,20 @@ export const KB = {
     [BTN.CANCEL_JOB, BTN.HOME],
   ]),
 
-  /** Shown after cycle completes while awaiting user's BEP-20 payout wallet or Skip */
-  payoutWalletPrompt: menu([
-    [BTN.SKIP_PAYOUT],
+  /** Shown immediately after full cycle completion so user picks payment destination */
+  payoutChoice: menu([
+    [BTN.PAYOUT_BEP20],
+    [BTN.PAYOUT_AGENT_WALLET],
     [BTN.HOME],
   ]),
 
-  /** Shown right after valid BEP-20 submission or Skip, before auto-payout & final summary */
+  /** Shown while waiting for user to paste a custom BEP-20 USDT wallet address */
+  payoutBep20Input: menu([
+    [BTN.PAYOUT_AGENT_WALLET],
+    [BTN.HOME],
+  ]),
+
+  /** Shown for legacy/recovered pending reward claim confirmation */
   claimReward: (amountUsdt: string) =>
     menu([
       [claimRewardButtonLabel(amountUsdt)],

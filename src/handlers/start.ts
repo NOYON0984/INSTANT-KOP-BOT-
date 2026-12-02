@@ -1,11 +1,11 @@
 // src/handlers/start.ts
-// /start & Home (🏠 মূল মেনু) command handlers — role-aware bottom Reply Keyboard main menu.
+// /start & Home (🏠 Main Menu) command handlers — role-aware bottom Reply Keyboard main menu.
 
 import { Context } from 'telegraf';
 import { getUser, safeUpdateUser, upsertUser } from '../db.js';
 import { isSessionConnected } from '../wallet.js';
 import { clearPendingPreview, isUserLocked } from '../executor.js';
-import { clearPendingPayout } from './execute.js';
+import { promptPendingPayoutChoice } from './execute.js';
 import {
   clearAdminWithdrawPrompt,
   clearAdminAnnouncementPrompt,
@@ -138,7 +138,7 @@ export async function handleStart(ctx: Context): Promise<void> {
 }
 
 /**
- * Global Home / Main Menu (`🏠 মূল মেনু`, `/home`, `/menu`) handler.
+ * Global Home / Main Menu (`🏠 Main Menu`, `/home`, `/menu`) handler.
  * Works from any screen/state, cleanly resetting transient prompt/awaiting states
  * without corrupting active running executions or completed execution/claim records.
  */
@@ -155,23 +155,31 @@ export async function handleHome(ctx: Context): Promise<void> {
     return;
   }
 
-  // Clear transient in-memory prompts without touching active job locks or completed DB records
+  // Clear transient preview state without touching active job locks or unpaid completed payouts
   clearPendingPreview(userId);
-  clearPendingPayout(userId);
 
   const running = isUserLocked(userId);
+  if (running) {
+    await ctx.reply(
+      `🏠 Main Menu\n\n` +
+      `⏳ A cycle is currently running in the background for your account. Tap "${BTN.CANCEL_JOB}" to stop it or wait until it finishes.`,
+      KB.cancelOnly,
+    );
+    return;
+  }
+
+  // Never discard an earned unpaid payout if the user accidentally taps Home
+  if (await promptPendingPayoutChoice(ctx, userId, { resetToChoice: true })) {
+    return;
+  }
+
   let isConnected = isSessionConnected(userId);
 
   try {
     const dbUser = await getUser(userId);
     if (dbUser) {
       isConnected = isConnected || dbUser.is_wallet_connected;
-      if (
-        !running &&
-        (dbUser.current_step === 'previewing' ||
-          dbUser.current_step === 'awaiting_payout_wallet' ||
-          dbUser.current_step === 'awaiting_claim')
-      ) {
+      if (dbUser.current_step === 'previewing') {
         await safeUpdateUser(userId, {
           current_step: isConnected ? 'connected' : 'start',
         });
@@ -179,15 +187,6 @@ export async function handleHome(ctx: Context): Promise<void> {
     }
   } catch (err) {
     logger.warn({ err, userId }, 'handleHome: DB state check/reset failed (continuing)');
-  }
-
-  if (running) {
-    await ctx.reply(
-      `🏠 মূল মেনু (Main Menu)\n\n` +
-      `⏳ আপনার একটি সাইকেল বর্তমানে ব্যাকগ্রাউন্ডে চলছে। কাজটি বন্ধ করতে চাইলে "${BTN.CANCEL_JOB}" চাপুন অথবা শেষ হওয়া পর্যন্ত অপেক্ষা করুন।`,
-      KB.cancelOnly,
-    );
-    return;
   }
 
   await handleStart(ctx);

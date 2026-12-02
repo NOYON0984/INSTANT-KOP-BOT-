@@ -17,14 +17,7 @@ import { getSession } from '../wallet.js';
 import { isAdminId } from '../config.js';
 import { KB } from '../keyboards.js';
 import { logger } from '../logger.js';
-
-async function safeAnswerCb(ctx: Context, text?: string): Promise<void> {
-  try {
-    if (ctx.callbackQuery) await ctx.answerCbQuery(text);
-  } catch {
-    // not a callback context — ignore
-  }
-}
+import { safeAnswerCb } from './utils.js';
 
 function formatAmount(raw: string | null | undefined, maxDecimals = 4): string {
   if (!raw) return '?';
@@ -85,9 +78,9 @@ export async function handleMyJobs(ctx: Context): Promise<void> {
   const shutdownFooter = slotEnded
     ? `\n\n⛔ ${SLOT_EXHAUSTED_BROADCAST_MESSAGE}`
     : isEmergencyShutdown()
-      ? `\n\n⚠️ কিছু যান্ত্রিক ত্রুটির কারণে সমস্যা হচ্ছে, বটটা আপডেট হচ্ছে।`
+      ? `\n\n⚠️ Due to a temporary technical issue, the bot is currently being updated.`
       : isBotPaused()
-        ? `\n\n⛔ বটটি বর্তমানে অ্যাডমিন কর্তৃক সাময়িকভাবে বন্ধ রাখা হয়েছে।`
+        ? `\n\n⛔ The bot is temporarily paused by the administrator.`
         : '';
 
   if (dbUnavailable) {

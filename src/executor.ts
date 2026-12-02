@@ -90,8 +90,20 @@ import { logger } from './logger.js';
 
 export const ALREADY_COMPLETED_MESSAGE = JAGER_ALREADY_COMPLETED_MESSAGE;
 
+// ─── Precompiled Regexes (zero per-call allocation in hot retry loops) ───────
+
+const STOP_PREFIX_RE        = /^[⛔⚠️❌]/;
+const WALLET_INELIGIBLE_RE  = /Wallet Not Eligible/i;
+const RETRY_JSON_MSG_RE     = /"message"\s*:\s*"([^"]+)"/;
+const HARD_STOP_FUNDS_RE    = /insufficient funds|insufficient balance|not enough (bnb|usdt)/i;
+const HARD_STOP_DEVMODE_RE  = /developer mode.*(not enabled|disabled|off|expired|exceeded|confirmation required)/i;
+const HARD_STOP_RISK_RE     = /PENDING_CONFIRMATION|\b351802\b|\b351804\b|Transaction risk is too high/i;
+const HARD_STOP_QUOTA_RE    = /quota exhausted|daily limit.*exceeded|exceed.*daily.*limit/i;
+const HARD_STOP_CONTRACT_RE = /\b(Quota|NoAgent|Paused|SoldOut|NotOpen|PoolRejected|TransfersClosed)\(\)/i;
+const HARD_STOP_CLI_RE      = /CLI binary not found|Invalid EVM/i;
+
 function ensureStopPrefix(reason: string): string {
-  return /^[⛔⚠️❌]/.test(reason.trim()) ? reason : `⛔ ${reason}`;
+  return STOP_PREFIX_RE.test(reason.trim()) ? reason : `⛔ ${reason}`;
 }
 
 /** Strict retry cap applied ONLY to Step E (Referral Reward Claim). */
@@ -139,7 +151,7 @@ function summarizeRetryError(err: unknown): string {
   const raw = String((err as Error)?.message ?? err ?? 'contract call failed')
     .replace(/\s+/g, ' ')
     .trim();
-  const msgMatch = raw.match(/"message"\s*:\s*"([^"]+)"/);
+  const msgMatch = raw.match(RETRY_JSON_MSG_RE);
   const clean = msgMatch ? msgMatch[1] : raw;
   return clean.length > 140 ? `${clean.slice(0, 140)}…` : clean;
 }
@@ -155,12 +167,12 @@ function isHardStopError(err: unknown): boolean {
   if (e?.isSessionExpired) return true;
   const msg = String(e?.message ?? err ?? '');
   return (
-    /insufficient funds|insufficient balance|not enough (bnb|usdt)/i.test(msg) ||
-    /developer mode.*(not enabled|disabled|off|expired|exceeded|confirmation required)/i.test(msg) ||
-    /PENDING_CONFIRMATION|\b351802\b|\b351804\b|Transaction risk is too high/i.test(msg) ||
-    /quota exhausted|daily limit.*exceeded|exceed.*daily.*limit/i.test(msg) ||
-    /\b(Quota|NoAgent|Paused|SoldOut|NotOpen|PoolRejected|TransfersClosed)\(\)/i.test(msg) ||
-    /CLI binary not found|Invalid EVM/i.test(msg)
+    HARD_STOP_FUNDS_RE.test(msg) ||
+    HARD_STOP_DEVMODE_RE.test(msg) ||
+    HARD_STOP_RISK_RE.test(msg) ||
+    HARD_STOP_QUOTA_RE.test(msg) ||
+    HARD_STOP_CONTRACT_RE.test(msg) ||
+    HARD_STOP_CLI_RE.test(msg)
   );
 }
 
@@ -341,7 +353,7 @@ export function formatCyclePreviewText(p: CyclePreview): string {
 
 export async function prepareCyclePreview(userId: number): Promise<PreviewResult> {
   if (!isAdminId(userId) && (isSlotExhaustedShutdown() || getSlotState().remaining <= 0)) {
-    return { ok: false, reason: '⛔ আপাতত Slot End পরবর্তী Slot এর জন্য অপেক্ষা করুন!' };
+    return { ok: false, reason: '⛔ Slots are currently full. Please wait for the next slot!' };
   }
   if (isBotPaused() && !isAdminId(userId)) {
     return { ok: false, reason: '⛔ The bot is currently stopped by the administrator. Please try again later.' };
@@ -422,7 +434,7 @@ export async function prepareCyclePreview(userId: number): Promise<PreviewResult
 
     if (!preflight.ok) {
       const reason = preflight.reason ?? 'Silent preflight checks failed.';
-      const isWalletIneligible = /Wallet Not Eligible|নট ইলিজিবল/i.test(reason);
+      const isWalletIneligible = WALLET_INELIGIBLE_RE.test(reason);
       await logExecution(userId, walletAddress, 'STOPPED', 0n, 0n, 0n, 0n, {}, agentId, reason);
       return { ok: false, notEligible: isWalletIneligible, reason: ensureStopPrefix(reason) };
     }
@@ -550,7 +562,7 @@ export async function runFullExecution(
       activeLocks.delete(userId);
       cancelFlags.delete(userId);
     }
-    return { ok: false, reason: '⛔ আপাতত Slot End পরবর্তী Slot এর জন্য অপেক্ষা করুন!' };
+    return { ok: false, reason: '⛔ Slots are currently full. Please wait for the next slot!' };
   }
   if (isBotPaused() && !isAdminId(userId)) {
     if (reservedPreview) {

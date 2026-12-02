@@ -1,9 +1,9 @@
 // src/startCache.ts
-// 10-minute TTL Start Cache (`স্টার্ট ক্যাশ`) for `/start` & Home welcome flow.
+// 10-minute TTL Start Cache for `/start` & Home welcome flow.
 //
 // Provides:
 //   1. Per-user start state cache strictly scoped by `telegram_user_id` (TTL = 10 min / 600,000 ms)
-//      so repeated `/start` / `🏠 মূল মেনু` calls avoid redundant DB round-trips.
+//      so repeated `/start` / `🏠 Main Menu` calls avoid redundant DB round-trips.
 //   2. Shared `/start` welcome photo `file_id` cache (TTL = 10 min / 600,000 ms) so Telegram
 //      serves the welcome image instantaneously without re-fetching the remote URL every time.
 //

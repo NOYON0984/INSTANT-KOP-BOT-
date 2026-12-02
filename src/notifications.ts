@@ -25,6 +25,8 @@ import { logger } from './logger.js';
 const FLUSH_INTERVAL_MS = 15_000; // background retry sweep every 15s
 const MAX_BACKOFF_SEC   = 300;    // cap retry backoff at 5 minutes
 const ADMIN_SEND_PACE_MS = 120;   // gentle per-alert pacing to avoid Telegram per-chat burst 429s
+const RETRY_AFTER_RE    = /retry after (\d+)/i;
+const HTML_PARSE_ERR_RE = /can't parse entities|unsupported start tag|unexpected end tag|parse_mode/i;
 
 let workerTelegram: Telegram | null = null;
 let flushTimer: NodeJS.Timeout | null = null;
@@ -44,7 +46,7 @@ export function computeNotificationBackoffSec(retryCount: number, err: unknown):
   if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > 0) {
     return Math.min(MAX_BACKOFF_SEC, Math.ceil(retryAfter) + 2);
   }
-  const msgMatch = String(e?.message ?? '').match(/retry after (\d+)/i);
+  const msgMatch = String(e?.message ?? '').match(RETRY_AFTER_RE);
   if (msgMatch) {
     const parsed = Number(msgMatch[1]);
     if (Number.isFinite(parsed) && parsed > 0) {
@@ -56,7 +58,7 @@ export function computeNotificationBackoffSec(retryCount: number, err: unknown):
 
 function isHtmlParseError(err: unknown): boolean {
   const msg = String((err as Error)?.message ?? err ?? '');
-  return /can't parse entities|unsupported start tag|unexpected end tag|parse_mode/i.test(msg);
+  return HTML_PARSE_ERR_RE.test(msg);
 }
 
 /**
