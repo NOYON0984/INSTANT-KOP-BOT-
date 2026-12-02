@@ -19,6 +19,8 @@ export const BTN = {
   CANCEL_PREVIEW:      '❌ Cancel Preview',
   PAYOUT_BEP20:        'Get Payment in Bep20 USDT address',
   PAYOUT_AGENT_WALLET: 'Get Payment in Agent wallet',
+  RECLAIM_BONUS:       'Reclaim Your $1 Bonus',
+  RETRY_RECLAIM_BONUS: '🔄 Retry',
   CLAIM_REWARD_PREFIX: '🎁 Claim Your Reward',
   MY_JOBS:             '📊 My Status & Jobs',
   CANCEL:              '❌ Cancel',
@@ -69,6 +71,14 @@ export const KB = {
     [BTN.HOME],
   ]),
 
+  /** Shown after blocked/already-used wallet connect when $1 referral bonus is unclaimed */
+  startWithReclaim: menu([
+    [BTN.RECLAIM_BONUS],
+    [BTN.CONNECT_WALLET],
+    [BTN.MY_JOBS],
+    [BTN.HOME],
+  ]),
+
   /** /start & Main Menu for normal users when wallet IS already connected */
   startConnected: menu([
     [BTN.COMPLETE_PROCESS],
@@ -87,6 +97,28 @@ export const KB = {
     [BTN.SWITCH_WALLET, BTN.MY_JOBS],
     [BTN.CANCEL, BTN.HOME],
   ]),
+
+  /** Shown after wallet connect when wallet stays connected AND $1 referral bonus is unclaimed */
+  afterConnectWithReclaim: menu([
+    [BTN.RECLAIM_BONUS],
+    [BTN.COMPLETE_PROCESS],
+    [BTN.SWITCH_WALLET, BTN.MY_JOBS],
+    [BTN.CANCEL, BTN.HOME],
+  ]),
+
+  /** Shown when a 50-attempt $1 bonus reclaim fails so the user can retry cleanly */
+  reclaimRetry: (isConnected: boolean) =>
+    isConnected
+      ? menu([
+          [BTN.RETRY_RECLAIM_BONUS],
+          [BTN.COMPLETE_PROCESS, BTN.SWITCH_WALLET],
+          [BTN.MY_JOBS, BTN.HOME],
+        ])
+      : menu([
+          [BTN.RETRY_RECLAIM_BONUS],
+          [BTN.CONNECT_WALLET, BTN.MY_JOBS],
+          [BTN.HOME],
+        ]),
 
   /** Shown on the single combined JAGER full-cycle preview (ONE confirmation) */
   confirmCycle: menu([

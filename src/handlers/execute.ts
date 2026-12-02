@@ -17,16 +17,26 @@ import {
   TOKEN_DECIMALS,
   normalizeAddress,
   verifyAgentReferrerOnChain,
+  checkWalletFreshness,
+  checkInviteRewardsWithRetry,
+  evaluateBonusReclaimEligibility,
 } from '../bsc.js';
 import {
   isUserLocked,
   isPreviewInProgress,
+  isReclaimRunning,
   prepareCyclePreview,
   reserveExecutionFromPreview,
   releaseReservedExecutionLock,
   clearPendingPreview,
   runFullExecution,
   cancelAllNonAdminExecutions,
+  getPendingBonusReclaimTarget,
+  setPendingBonusReclaimTarget,
+  clearPendingBonusReclaimTarget,
+  reserveBonusReclaimLock,
+  releaseReservedReclaimLock,
+  runBonusReclaim,
   ALREADY_COMPLETED_MESSAGE,
   CLAIM_MAX_ATTEMPTS,
   ExecutionSuccess,
@@ -35,6 +45,7 @@ import { generateExecutionSummary } from '../gemini.js';
 import {
   safeUpdateUser,
   hasCompletedCycleForAgent,
+  hasClaimedStepEBonusForWallet,
   updateExecutionPayout,
   getPendingPayoutExecution,
   getWithdrawAmountUsdt,
@@ -47,6 +58,7 @@ import {
   isSlotExhaustedShutdown,
   PayoutMode,
 } from '../db.js';
+import { invalidateUserStartCache } from '../startCache.js';
 import {
   enqueueAndDeliverAdminNotifications,
 } from '../notifications.js';
@@ -381,9 +393,14 @@ export async function handleCompleteProcess(ctx: Context): Promise<void> {
   if (!userId) return;
   if (!(await guardNonAdminUser(ctx))) return;
 
-  if (isUserLocked(userId)) {
+  if (isUserLocked(userId) || isReclaimRunning(userId)) {
     await safeAnswerCb(ctx, 'Job already running');
-    await ctx.reply('⏳ A job is already running. Please wait or tap Cancel.', KB.cancelOnly);
+    await ctx.reply(
+      isReclaimRunning(userId)
+        ? '⏳ A $1 bonus reclaim is currently running. Please wait or tap Cancel.'
+        : '⏳ A job is already running. Please wait or tap Cancel.',
+      KB.cancelOnly,
+    );
     return;
   }
 
@@ -546,7 +563,12 @@ export async function handleConfirmExecuteCycle(ctx: Context): Promise<void> {
   if (!reserved.ok) {
     if (reserved.reason === 'locked') {
       await safeAnswerCb(ctx, 'Already running…');
-      await ctx.reply('⏳ Your JAGER full cycle is already running. Please wait or tap Cancel.', KB.cancelOnly);
+      await ctx.reply(
+        isReclaimRunning(userId)
+          ? '⏳ A $1 bonus reclaim is currently running for your account. Please wait or tap Cancel.'
+          : '⏳ Your JAGER full cycle is already running. Please wait or tap Cancel.',
+        KB.cancelOnly,
+      );
     } else {
       await safeAnswerCb(ctx, 'Preview expired');
       await ctx.reply(
@@ -1748,4 +1770,307 @@ async function notifyAdminEmergencyShutdown(
   } catch (err) {
     logger.error({ err: (err as Error)?.message, userId: state.userId }, 'notifyAdminEmergencyShutdown unexpected error');
   }
+}
+
+// ─── Standalone $1 Referral Bonus Reclaim Handler (Up to 50 Attempts + Retry) ─
+
+const FULL_TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+
+/**
+ * Triggered by `Reclaim Your $1 Bonus`, `🔄 Retry`, `/reclaim`, or inline callback.
+ * Retries the $1 referral bonus claim (Step E / jager.live invite-rewards) up to
+ * 50 attempts with adaptive backoff. On failure after 50 attempts, reports the
+ * exact error cleanly in English and attaches a `🔄 Retry` button so the user can
+ * try again safely without getting stuck in a broken state.
+ */
+export async function handleReclaimBonus(ctx: Context): Promise<void> {
+  const userId = ctx.from?.id;
+  if (!userId) return;
+  if (!(await guardNonAdminUser(ctx))) return;
+
+  if (isUserLocked(userId)) {
+    await safeAnswerCb(ctx, 'Job already running');
+    await ctx.reply('⏳ A full cycle is currently running for your account. Please wait or tap Cancel.', KB.cancelOnly);
+    return;
+  }
+
+  if (isReclaimRunning(userId)) {
+    await safeAnswerCb(ctx, 'Reclaim already running');
+    await ctx.reply('⏳ A $1 bonus reclaim is already running for your account. Please wait or tap Cancel.', KB.cancelOnly);
+    return;
+  }
+
+  if (isPreviewInProgress(userId)) {
+    await safeAnswerCb(ctx, 'Preview in progress');
+    await ctx.reply('⏳ A preview is currently being prepared for your account. Please wait a moment.', KB.homeOnly);
+    return;
+  }
+
+  const pendingPayoutStage = await hasPendingPayoutOrClaim(userId);
+  if (pendingPayoutStage) {
+    await safeAnswerCb(ctx, 'Complete your pending payout first');
+    await promptPendingPayoutChoice(ctx, userId);
+    return;
+  }
+
+  // Resolve target wallet: prefer the pending reclaim target captured on wallet connect/retry;
+  // otherwise inspect the currently connected wallet live.
+  let target = getPendingBonusReclaimTarget(userId);
+
+  if (!target) {
+    const { connected, address, dbAgentId } = await isSessionConnectedDb(userId);
+    if (!connected || !address) {
+      await safeAnswerCb(ctx, 'Connect wallet first');
+      await ctx.reply(
+        'ℹ️ No wallet with an unclaimed $1 bonus is currently active.\n\n' +
+        'Tap "🔗 Connect Your Binance Wallet" to connect your wallet and automatically check $1 bonus eligibility.',
+        KB.start,
+      );
+      return;
+    }
+
+    const memSession = getSession(userId);
+    const knownAgentId = memSession?.agentIdName ?? dbAgentId ?? undefined;
+
+    let walletAddress: string;
+    try {
+      walletAddress = normalizeAddress(address, 'handleReclaimBonus.wallet');
+    } catch {
+      await safeAnswerCb(ctx, 'Invalid wallet address');
+      await ctx.reply('❌ Could not read a valid BSC wallet address. Please reconnect your wallet.', KB.start);
+      return;
+    }
+
+    const [localCompleted, freshness, inviteRewards, dbStepEClaim] = await Promise.all([
+      hasCompletedCycleForAgent({
+        mintContract: ADDR.MINT_CONTRACT,
+        agentIdName: knownAgentId ?? null,
+        walletAddress,
+      }),
+      checkWalletFreshness(walletAddress),
+      checkInviteRewardsWithRetry(walletAddress),
+      hasClaimedStepEBonusForWallet({
+        walletAddress,
+        agentIdName: knownAgentId ?? null,
+      }),
+    ]);
+
+    const resolvedAgentId = freshness.agentId || knownAgentId;
+    let isLocallyCompleted = localCompleted.completed;
+    let isDbBonusClaimed = dbStepEClaim.claimed;
+    if (resolvedAgentId && resolvedAgentId !== knownAgentId) {
+      const [resolvedCompleted, resolvedBonusClaim] = await Promise.all([
+        !isLocallyCompleted
+          ? hasCompletedCycleForAgent({
+              mintContract: ADDR.MINT_CONTRACT,
+              agentIdName: resolvedAgentId,
+              walletAddress,
+            })
+          : Promise.resolve({ completed: true }),
+        !isDbBonusClaimed
+          ? hasClaimedStepEBonusForWallet({
+              walletAddress,
+              agentIdName: resolvedAgentId,
+            })
+          : Promise.resolve({ claimed: true }),
+      ]);
+      if (resolvedCompleted.completed) isLocallyCompleted = true;
+      if (resolvedBonusClaim.claimed) isDbBonusClaimed = true;
+    }
+
+    const bonusCheck = evaluateBonusReclaimEligibility({
+      inviteRewards,
+      freshness,
+      localCompleted: isLocallyCompleted,
+      dbBonusClaimed: isDbBonusClaimed,
+    });
+
+    if (bonusCheck.alreadyClaimed) {
+      await safeAnswerCb(ctx, 'Bonus already claimed');
+      await ctx.reply(
+        `✅ The $1 referral bonus for this wallet (${walletAddress}) has already been claimed.\n\n` +
+        `No further reclaim is needed.`,
+        KB.afterConnect,
+      );
+      return;
+    }
+
+    if (!bonusCheck.canReclaim) {
+      await safeAnswerCb(ctx, 'No unclaimed bonus found');
+      await ctx.reply(
+        `ℹ️ No unclaimed $1 referral bonus is currently available to reclaim for this wallet (${walletAddress}).`,
+        KB.afterConnect,
+      );
+      return;
+    }
+
+    target = setPendingBonusReclaimTarget(userId, {
+      walletAddress,
+      agentId: resolvedAgentId,
+      keepSessionConnected: true,
+    });
+  }
+
+  // Synchronously acquire per-user AND per-wallet locks BEFORE any async sendMessage (prevents double-tap races)
+  const reserved = reserveBonusReclaimLock(userId, target.walletAddress);
+  if (!reserved.ok) {
+    await safeAnswerCb(ctx, 'Reclaim already in progress');
+    if (reserved.reason === 'wallet_locked') {
+      await ctx.reply(
+        '⏳ A $1 bonus reclaim is already in progress for this wallet. Please wait a moment.',
+        isSessionConnected(userId) ? KB.afterConnect : KB.start,
+      );
+    } else if (reserved.reason === 'user_locked') {
+      await ctx.reply(
+        '⏳ A job or $1 bonus reclaim is already running for your account. Please wait or tap Cancel.',
+        KB.cancelOnly,
+      );
+    } else {
+      clearPendingBonusReclaimTarget(userId);
+      await ctx.reply('❌ Invalid wallet address for bonus reclaim. Please reconnect your wallet.', KB.start);
+    }
+    return;
+  }
+
+  let chatId: number;
+  let messageId: number;
+
+  try {
+    await safeAnswerCb(ctx, 'Starting $1 bonus reclaim…');
+    const initialMsg = await ctx.reply(
+      `🎁 Starting $1 Referral Bonus Reclaim (up to ${CLAIM_MAX_ATTEMPTS} attempts)…\n` +
+      `💳 Wallet: ${reserved.walletAddress}\n` +
+      (target.agentId ? `🤖 Agent ID: ${target.agentId}\n` : '') +
+      `\nChecking live reward status…`,
+      KB.cancelOnly,
+    );
+    chatId = initialMsg.chat.id;
+    messageId = initialMsg.message_id;
+  } catch (setupErr) {
+    releaseReservedReclaimLock(userId, reserved.walletAddress);
+    logger.error({ err: setupErr, userId }, 'handleReclaimBonus failed before starting runBonusReclaim');
+    return;
+  }
+
+  const onStatus = async (text: string): Promise<void> => {
+    try {
+      await ctx.telegram.editMessageText(chatId, messageId, undefined, truncateForTelegram(text));
+    } catch { /* message deleted or unchanged — ignore */ }
+  };
+
+  const targetWallet = reserved.walletAddress;
+  const targetAgentId = target.agentId;
+  const keepSessionConnected = target.keepSessionConnected;
+
+  // Run asynchronously so the bot stays responsive to Cancel and all other users
+  runBonusReclaim({
+    userId,
+    walletAddress: targetWallet,
+    agentId: targetAgentId,
+    onStatus,
+    lockAlreadyReserved: true,
+  })
+    .then(async (res) => {
+      const stillConnected = isSessionConnected(userId);
+
+      if (res.ok) {
+        clearPendingBonusReclaimTarget(userId);
+        invalidateUserStartCache(userId);
+
+        const doneKeyboard = stillConnected ? KB.afterConnect : KB.start;
+        const hasRealTxHash = FULL_TX_HASH_RE.test(res.txHash);
+
+        const successLines = res.alreadyClaimed
+          ? [
+              `✅ $1 Referral Bonus Already Claimed`,
+              ``,
+              `💳 Wallet: ${res.walletAddress}`,
+              ...(res.agentId ? [`🤖 Agent ID: ${res.agentId}`] : []),
+              `💵 Paid Amount: ${res.paidUsdt} USDT`,
+              ...(hasRealTxHash ? [`🔗 TX Hash: ${res.txHash}`] : []),
+              ``,
+              `This wallet has already received its $1 referral bonus. No further reclaim is needed.`,
+            ]
+          : [
+              `✅ $1 Referral Bonus Reclaimed Successfully!`,
+              ``,
+              `💳 Wallet: ${res.walletAddress}`,
+              ...(res.agentId ? [`🤖 Agent ID: ${res.agentId}`] : []),
+              `💵 Bonus Claimed: +${res.paidUsdt} USDT (BEP-20)`,
+              `🔁 Attempts: ${res.attempts}/${res.maxAttempts}`,
+              `🔗 TX Hash: ${res.txHash}`,
+              ``,
+              `The $1 referral bonus has been confirmed on BSC and credited directly to your wallet.`,
+            ];
+
+        await safeReplaceAndSend(
+          ctx,
+          chatId,
+          messageId,
+          successLines.join('\n'),
+          doneKeyboard.reply_markup,
+        );
+        return;
+      }
+
+      if (res.cancelled) {
+        const cancelKeyboard = stillConnected ? KB.afterConnect : KB.start;
+        await safeReplaceAndSend(
+          ctx,
+          chatId,
+          messageId,
+          `⚠️ $1 Referral Bonus Reclaim Cancelled\n\n` +
+          `💳 Wallet: ${res.walletAddress}\n` +
+          `🔁 Attempts: ${res.attempts}/${res.maxAttempts}\n` +
+          `Reason: ${res.reason}`,
+          cancelKeyboard.reply_markup,
+        );
+        return;
+      }
+
+      // Failed cleanly after up to 50 attempts — preserve target with fresh TTL & show Retry option
+      setPendingBonusReclaimTarget(userId, {
+        walletAddress: targetWallet,
+        agentId: targetAgentId,
+        keepSessionConnected: keepSessionConnected || stillConnected,
+      });
+
+      const failLines = [
+        `❌ $1 Referral Bonus Reclaim Failed`,
+        ``,
+        `💳 Wallet: ${res.walletAddress}`,
+        ...(res.agentId ? [`🤖 Agent ID: ${res.agentId}`] : []),
+        `🔁 Attempts: ${res.attempts}/${res.maxAttempts}`,
+        `⚠️ Reason: ${res.reason}`,
+        ``,
+        `The $1 referral bonus could not be confirmed within ${res.maxAttempts} attempts.`,
+        `Tap "${BTN.RETRY_RECLAIM_BONUS}" below to try again safely, or connect a different wallet.`,
+      ];
+
+      await safeReplaceAndSend(
+        ctx,
+        chatId,
+        messageId,
+        failLines.join('\n'),
+        KB.reclaimRetry(stillConnected).reply_markup,
+      );
+    })
+    .catch(async (err: Error) => {
+      logger.error({ err: err?.message ?? String(err), userId, targetWallet }, 'Unexpected error in handleReclaimBonus');
+      const stillConnected = isSessionConnected(userId);
+      setPendingBonusReclaimTarget(userId, {
+        walletAddress: targetWallet,
+        agentId: targetAgentId,
+        keepSessionConnected: keepSessionConnected || stillConnected,
+      });
+      await safeReplaceAndSend(
+        ctx,
+        chatId,
+        messageId,
+        `❌ $1 Referral Bonus Reclaim Failed\n\n` +
+        `Unexpected error: ${err?.message ?? String(err)}\n\n` +
+        `Tap "${BTN.RETRY_RECLAIM_BONUS}" below to try again safely.`,
+        KB.reclaimRetry(stillConnected).reply_markup,
+      );
+    });
 }

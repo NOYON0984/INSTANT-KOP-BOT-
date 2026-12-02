@@ -1592,6 +1592,158 @@ export async function hasCompletedCycleForAgent(opts: {
   }
 }
 
+// ─── Step E ($1 Referral Bonus) Claim Tracking & Reclaim Persistence ─────────
+
+const MAX_CLAIMED_STEP_E_MEM = 10_000;
+const claimedStepEBonusesMem = new Set<string>();
+
+function addClaimedStepEMemKey(key: string): void {
+  claimedStepEBonusesMem.add(key);
+  if (claimedStepEBonusesMem.size > MAX_CLAIMED_STEP_E_MEM) {
+    const excess = claimedStepEBonusesMem.size - MAX_CLAIMED_STEP_E_MEM;
+    let removed = 0;
+    for (const k of claimedStepEBonusesMem) {
+      claimedStepEBonusesMem.delete(k);
+      removed++;
+      if (removed >= excess) break;
+    }
+  }
+}
+
+/** Records in memory that a wallet / Agent ID has already claimed its $1 referral bonus (Step E). */
+export function recordClaimedStepEBonusInMemory(opts: {
+  walletAddress?: string | null;
+  agentIdName?: string | null;
+}): void {
+  const wallet = opts.walletAddress?.trim().toLowerCase();
+  if (wallet) addClaimedStepEMemKey(`wallet:${wallet}`);
+  const agent = opts.agentIdName?.trim().toLowerCase();
+  if (agent) addClaimedStepEMemKey(`agent:${agent}`);
+}
+
+export interface StepEBonusClaimCheckResult {
+  claimed: boolean;
+  txHash?: string;
+  amountUsdt?: string;
+}
+
+/**
+ * Checks whether our DB or in-memory tracker already has a confirmed Step E
+ * ($1 referral bonus) claim for the given wallet address or `.ai` Agent ID.
+ */
+export async function hasClaimedStepEBonusForWallet(opts: {
+  walletAddress?: string | null;
+  agentIdName?: string | null;
+}): Promise<StepEBonusClaimCheckResult> {
+  const wallet = opts.walletAddress?.trim().toLowerCase() || null;
+  const agent  = opts.agentIdName?.trim().toLowerCase() || null;
+  if (!wallet && !agent) return { claimed: false };
+
+  if (
+    (wallet && claimedStepEBonusesMem.has(`wallet:${wallet}`)) ||
+    (agent && claimedStepEBonusesMem.has(`agent:${agent}`))
+  ) {
+    return { claimed: true };
+  }
+
+  try {
+    const { rows } = await pool.query<{
+      invite_reward_usdt: string | null;
+      claim_tx: string | null;
+    }>(
+      `SELECT e.invite_reward_usdt::text AS invite_reward_usdt,
+              e.tx_hashes->>'claim'      AS claim_tx
+       FROM executions e
+       WHERE e.status = 'COMPLETED'
+         AND (
+           ($1::text IS NOT NULL AND (
+             LOWER(COALESCE(e.wallet_address, '')) = $1 OR
+             LOWER(COALESCE(e.agent_id_name, '')) = $1
+           ))
+           OR ($2::text IS NOT NULL AND LOWER(COALESCE(e.agent_id_name, '')) = $2)
+         )
+         AND (
+           COALESCE(e.invite_reward_usdt, 0) > 0
+           OR COALESCE(e.tx_hashes->>'claim', '') ~ '^0x[0-9a-fA-F]{64}$'
+           OR COALESCE(e.tx_hashes->>'claim', '') LIKE 'settled-onchain%'
+         )
+       ORDER BY e.created_at DESC
+       LIMIT 1`,
+      [wallet, agent],
+    );
+    dbReady = true;
+
+    const row = rows[0];
+    if (row) {
+      recordClaimedStepEBonusInMemory({ walletAddress: wallet, agentIdName: agent });
+      return {
+        claimed: true,
+        txHash: row.claim_tx ?? undefined,
+        amountUsdt: row.invite_reward_usdt ?? undefined,
+      };
+    }
+    return { claimed: false };
+  } catch (err) {
+    logger.warn({ err: (err as Error)?.message, wallet, agent }, 'hasClaimedStepEBonusForWallet: DB check failed');
+    return { claimed: false };
+  }
+}
+
+/**
+ * Persists a successfully reclaimed Step E ($1 referral bonus) into memory and
+ * updates any matching COMPLETED execution row that had not yet recorded a claim.
+ */
+export async function recordReclaimedStepEBonus(opts: {
+  walletAddress: string;
+  agentIdName?: string | null;
+  txHash: string;
+  amountUsdt?: string;
+  attempts?: number;
+  telegramUserId?: number;
+}): Promise<boolean> {
+  const wallet = opts.walletAddress.trim().toLowerCase();
+  const agent  = opts.agentIdName?.trim().toLowerCase() || null;
+  recordClaimedStepEBonusInMemory({ walletAddress: wallet, agentIdName: agent });
+
+  const parsedAmt = opts.amountUsdt != null ? Number(opts.amountUsdt) : NaN;
+  const amountStr = Number.isFinite(parsedAmt) && parsedAmt > 0 ? parsedAmt.toFixed(6) : null;
+
+  try {
+    await withDbRetry('recordReclaimedStepEBonus', async () => {
+      await pool.query(
+        `UPDATE executions
+         SET invite_reward_usdt = COALESCE(NULLIF(invite_reward_usdt, 0), $3::numeric),
+             claim_attempts     = COALESCE($4::int, claim_attempts),
+             tx_hashes          = COALESCE(tx_hashes, '{}'::jsonb) || jsonb_build_object('claim', $5::text)
+         WHERE id = (
+           SELECT id FROM executions
+           WHERE status = 'COMPLETED'
+             AND (
+               LOWER(COALESCE(wallet_address, '')) = $1
+               OR ($2::text IS NOT NULL AND LOWER(COALESCE(agent_id_name, '')) = $2)
+             )
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1
+         )`,
+        [wallet, agent, amountStr, opts.attempts ?? null, opts.txHash],
+      );
+    }, 3);
+    if (opts.telegramUserId) {
+      invalidateUserReadCache(opts.telegramUserId);
+    } else {
+      userReadCache.invalidatePrefix('execs:');
+      invalidateAdminReadCache();
+    }
+    return true;
+  } catch (err) {
+    logger.warn(
+      { err: (err as Error)?.message, wallet, txHash: opts.txHash },
+      'recordReclaimedStepEBonus: DB update failed (tracked in memory)',
+    );
+    return false;
+  }
+}
+
 export async function getUserExecutions(
   userId: number,
   opts?: { bypassCache?: boolean },

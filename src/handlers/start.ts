@@ -4,7 +4,12 @@
 import { Context } from 'telegraf';
 import { getUser, safeUpdateUser, upsertUser } from '../db.js';
 import { isSessionConnected } from '../wallet.js';
-import { clearPendingPreview, isUserLocked } from '../executor.js';
+import {
+  clearPendingPreview,
+  isUserLocked,
+  isReclaimRunning,
+  clearPendingBonusReclaimTarget,
+} from '../executor.js';
 import { promptPendingPayoutChoice } from './execute.js';
 import {
   clearAdminWithdrawPrompt,
@@ -159,14 +164,19 @@ export async function handleHome(ctx: Context): Promise<void> {
   clearPendingPreview(userId);
 
   const running = isUserLocked(userId);
-  if (running) {
+  const reclaiming = isReclaimRunning(userId);
+  if (running || reclaiming) {
     await ctx.reply(
       `🏠 Main Menu\n\n` +
-      `⏳ A cycle is currently running in the background for your account. Tap "${BTN.CANCEL_JOB}" to stop it or wait until it finishes.`,
+      (reclaiming
+        ? `⏳ A $1 bonus reclaim is currently running in the background for your account. Tap "${BTN.CANCEL_JOB}" to stop it or wait until it finishes.`
+        : `⏳ A cycle is currently running in the background for your account. Tap "${BTN.CANCEL_JOB}" to stop it or wait until it finishes.`),
       KB.cancelOnly,
     );
     return;
   }
+
+  clearPendingBonusReclaimTarget(userId);
 
   // Never discard an earned unpaid payout if the user accidentally taps Home
   if (await promptPendingPayoutChoice(ctx, userId, { resetToChoice: true })) {

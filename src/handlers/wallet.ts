@@ -11,18 +11,27 @@ import {
 import {
   ADDR,
   checkWalletFreshness,
+  checkInviteRewardsWithRetry,
+  evaluateBonusReclaimEligibility,
+  BonusReclaimEligibility,
   JAGER_ALREADY_COMPLETED_MESSAGE,
 } from '../bsc.js';
 import { generateQrBuffer } from '../qr.js';
 import {
   safeUpdateUser,
   hasCompletedCycleForAgent,
+  hasClaimedStepEBonusForWallet,
   getWithdrawAmountUsdt,
 } from '../db.js';
-import { isUserLocked } from '../executor.js';
+import {
+  isUserLocked,
+  isReclaimRunning,
+  setPendingBonusReclaimTarget,
+  clearPendingBonusReclaimTarget,
+} from '../executor.js';
 import { hasPendingPayoutOrClaim } from './execute.js';
 import { isAdminId } from '../config.js';
-import { KB } from '../keyboards.js';
+import { BTN, KB } from '../keyboards.js';
 import { logger } from '../logger.js';
 import { invalidateUserStartCache } from '../startCache.js';
 import { safeAnswerCb, disconnectAndResetUserWallet } from './utils.js';
@@ -30,6 +39,20 @@ import { safeAnswerCb, disconnectAndResetUserWallet } from './utils.js';
 const ADMIN_USER_MODE_BLOCKED_MSG =
   '🛡️ Admin Role Isolation: Admin accounts cannot use regular user wallet pairing or task execution.\n\n' +
   'Use /admin → "💼 Connect Admin Wallet" (/admin_wallet) to manage the Admin Auto-Payment Treasury Wallet.';
+
+function buildBonusReclaimNotice(bonus: BonusReclaimEligibility): string {
+  if (!bonus.canReclaim) return '';
+  const pendingDetail =
+    bonus.pendingUsdt > 0
+      ? ` (${bonus.pendingUsdt.toFixed(2)} USDT ready to claim)`
+      : bonus.rewardsPaused
+        ? ' (bonus payouts are temporarily paused — you can try again below)'
+        : '';
+  return (
+    `\n\n🎁 $1 Referral Bonus Status: Not claimed yet${pendingDetail}.\n` +
+    `Tap "${BTN.RECLAIM_BONUS}" below to claim your $1 referral bonus (up to 50 automatic attempts).`
+  );
+}
 
 /**
  * Authoritative on-connect eligibility check scoped strictly to the current
@@ -39,23 +62,43 @@ const ADMIN_USER_MODE_BLOCKED_MSG =
  *   2. Checks on-chain `JagentMintV2` (`registrar`, `mintedCount`, `quotaOf`, `paidOnce`, `paused`)
  *      + live `jager.live/api/agent/status` → immediately blocks ineligible wallets
  *      (`NO_AGENT_ID`, `ALREADY_MINTED`, `INSUFFICIENT_QUOTA`, `MINT_PAUSED`, `CHECK_UNAVAILABLE`)
- *      with a clear bilingual "Wallet Not Eligible" notification so users cannot enter a broken cycle.
+ *      with a clear "Wallet Not Eligible" notification so users cannot enter a broken cycle.
+ *   3. Concurrently checks whether the $1 referral bonus (Step E / invite-rewards) has
+ *      already been claimed on this wallet so eligible users with an unclaimed $1 bonus
+ *      are offered the "Reclaim Your $1 Bonus" button without altering existing warnings.
  */
 async function checkConnectedWalletStatus(
   userId: number,
   walletAddress: string,
   agentIdName?: string,
 ): Promise<
-  | { blocked: true; message: string; keyboard: typeof KB.start; keepSession?: boolean }
-  | { blocked: false; resolvedAgentId?: string; freshnessNote: string }
+  | {
+      blocked: true;
+      message: string;
+      keyboard: typeof KB.start;
+      keepSession?: boolean;
+      resolvedAgentId?: string;
+      bonusEligibility: BonusReclaimEligibility;
+    }
+  | {
+      blocked: false;
+      resolvedAgentId?: string;
+      freshnessNote: string;
+      bonusEligibility: BonusReclaimEligibility;
+    }
 > {
-  const [localCompleted, freshness] = await Promise.all([
+  const [localCompleted, freshness, inviteRewards, dbStepEClaim] = await Promise.all([
     hasCompletedCycleForAgent({
       mintContract: ADDR.MINT_CONTRACT,
       agentIdName: agentIdName ?? null,
       walletAddress,
     }),
     checkWalletFreshness(walletAddress),
+    checkInviteRewardsWithRetry(walletAddress),
+    hasClaimedStepEBonusForWallet({
+      walletAddress,
+      agentIdName: agentIdName ?? null,
+    }),
   ]);
 
   const resolvedAgentId = freshness.agentId || agentIdName || undefined;
@@ -63,35 +106,70 @@ async function checkConnectedWalletStatus(
     await syncAgentId(userId, resolvedAgentId);
   }
 
-  // Re-check DB lock using the on-chain resolved .ai Agent ID if not known before
-  if (!localCompleted.completed && resolvedAgentId && resolvedAgentId !== agentIdName) {
-    const resolvedCompleted = await hasCompletedCycleForAgent({
-      mintContract: ADDR.MINT_CONTRACT,
-      agentIdName: resolvedAgentId,
-      walletAddress,
-    });
+  let isLocallyCompleted = localCompleted.completed;
+  let matchedBy = localCompleted.matchedBy;
+  let isDbBonusClaimed = dbStepEClaim.claimed;
+
+  // Re-check DB locks using the on-chain resolved .ai Agent ID if not known before
+  if (resolvedAgentId && resolvedAgentId !== agentIdName) {
+    const [resolvedCompleted, resolvedBonusClaim] = await Promise.all([
+      !isLocallyCompleted
+        ? hasCompletedCycleForAgent({
+            mintContract: ADDR.MINT_CONTRACT,
+            agentIdName: resolvedAgentId,
+            walletAddress,
+          })
+        : Promise.resolve({ completed: true, matchedBy }),
+      !isDbBonusClaimed
+        ? hasClaimedStepEBonusForWallet({
+            walletAddress,
+            agentIdName: resolvedAgentId,
+          })
+        : Promise.resolve({ claimed: true }),
+    ]);
+
     if (resolvedCompleted.completed) {
-      logger.info(
-        { userId, walletAddress, resolvedAgentId, matchedBy: resolvedCompleted.matchedBy },
-        'Wallet connect blocked: resolved .ai Agent ID already completed JAGER cycle',
-      );
-      return {
-        blocked: true,
-        message: JAGER_ALREADY_COMPLETED_MESSAGE,
-        keyboard: KB.start,
-      };
+      isLocallyCompleted = true;
+      matchedBy = resolvedCompleted.matchedBy;
+    }
+    if (resolvedBonusClaim.claimed) {
+      isDbBonusClaimed = true;
     }
   }
 
-  if (localCompleted.completed) {
+  const bonusEligibility = evaluateBonusReclaimEligibility({
+    inviteRewards,
+    freshness,
+    localCompleted: isLocallyCompleted,
+    dbBonusClaimed: isDbBonusClaimed,
+  });
+
+  logger.info(
+    {
+      userId,
+      walletAddress,
+      resolvedAgentId: resolvedAgentId ?? null,
+      localCompleted: isLocallyCompleted,
+      freshnessCode: freshness.reasonCode,
+      bonusCanReclaim: bonusEligibility.canReclaim,
+      bonusAlreadyClaimed: bonusEligibility.alreadyClaimed,
+      bonusPendingUsdt: bonusEligibility.pendingUsdt,
+      bonusPaidUsdt: bonusEligibility.paidUsdt,
+    },
+    'Evaluated wallet connect eligibility & $1 bonus reclaim status',
+  );
+
+  if (isLocallyCompleted) {
     logger.info(
-      { userId, walletAddress, agentIdName: resolvedAgentId, matchedBy: localCompleted.matchedBy },
+      { userId, walletAddress, agentIdName: resolvedAgentId, matchedBy },
       'Wallet connect blocked: Agent ID / Wallet already completed JAGER full cycle (1-time limit)',
     );
     return {
       blocked: true,
       message: JAGER_ALREADY_COMPLETED_MESSAGE,
       keyboard: KB.start,
+      resolvedAgentId,
+      bonusEligibility,
     };
   }
 
@@ -113,6 +191,8 @@ async function checkConnectedWalletStatus(
       message: freshness.userMessage ?? `⛔ Wallet Not Eligible\n\n${freshness.reason ?? 'Wallet does not meet eligibility requirements.'}`,
       keyboard: KB.start,
       keepSession: freshness.reasonCode === 'MINT_PAUSED' || freshness.reasonCode === 'CHECK_UNAVAILABLE',
+      resolvedAgentId,
+      bonusEligibility,
     };
   }
 
@@ -120,6 +200,7 @@ async function checkConnectedWalletStatus(
     blocked: false,
     resolvedAgentId,
     freshnessNote: `Eligible ✅ (minted: ${freshness.minted.toString()}, remaining: ${freshness.remaining.toString()} | Limit: 1 cycle per ID/wallet)`,
+    bonusEligibility,
   };
 }
 
@@ -133,9 +214,14 @@ export async function handleConnectWallet(ctx: Context): Promise<void> {
     return;
   }
 
-  if (isUserLocked(userId)) {
+  if (isUserLocked(userId) || isReclaimRunning(userId)) {
     await safeAnswerCb(ctx, 'Job currently running');
-    await ctx.reply('⏳ A job is already running. Please wait for it to finish or tap Cancel first.', KB.cancelOnly);
+    await ctx.reply(
+      isReclaimRunning(userId)
+        ? '⏳ A $1 bonus reclaim is currently running. Please wait for it to finish or tap Cancel first.'
+        : '⏳ A job is already running. Please wait for it to finish or tap Cancel first.',
+      KB.cancelOnly,
+    );
     return;
   }
 
@@ -178,6 +264,7 @@ export async function handleConnectWallet(ctx: Context): Promise<void> {
   }
 
   try {
+    clearPendingBonusReclaimTarget(userId);
     const session = await generatePairingUri(userId);
 
     if (!session) {
@@ -190,33 +277,68 @@ export async function handleConnectWallet(ctx: Context): Promise<void> {
       return;
     }
 
-    // Handle already-connected case — run immediate JAGER eligibility & 1-time limit check
+    // Handle already-connected case — run immediate JAGER eligibility, 1-time limit & $1 bonus check
     if (session.walletAddress) {
       const status = await checkConnectedWalletStatus(userId, session.walletAddress, session.agentIdName);
+      const displayAgent = status.resolvedAgentId ?? session.agentIdName;
+      const bonusNotice = buildBonusReclaimNotice(status.bonusEligibility);
+
       if (status.blocked) {
         if (status.keepSession) {
-          await ctx.reply(status.message, KB.afterConnect);
+          if (status.bonusEligibility.canReclaim) {
+            setPendingBonusReclaimTarget(userId, {
+              walletAddress: session.walletAddress,
+              agentId: displayAgent,
+              keepSessionConnected: true,
+            });
+          } else {
+            clearPendingBonusReclaimTarget(userId);
+          }
+          await ctx.reply(
+            `${status.message}${bonusNotice}`,
+            status.bonusEligibility.canReclaim ? KB.afterConnectWithReclaim : KB.afterConnect,
+          );
           return;
         }
         // Automatically sign out the completed/ineligible wallet concurrently so the user can immediately
         // pair a different eligible .ai Agent ID / wallet on their next tap.
         await disconnectAndResetUserWallet(userId);
+        if (status.bonusEligibility.canReclaim) {
+          setPendingBonusReclaimTarget(userId, {
+            walletAddress: session.walletAddress,
+            agentId: displayAgent,
+            keepSessionConnected: false,
+          });
+        } else {
+          clearPendingBonusReclaimTarget(userId);
+        }
         await ctx.reply(
           `${status.message}\n\n` +
-          `🔄 This wallet has been signed out automatically. Tap "🔗 Connect Your Binance Wallet" to connect a different eligible .ai wallet.`,
-          status.keyboard,
+          `🔄 This wallet has been signed out automatically. Tap "🔗 Connect Your Binance Wallet" to connect a different eligible .ai wallet.` +
+          bonusNotice,
+          status.bonusEligibility.canReclaim ? KB.startWithReclaim : status.keyboard,
         );
         return;
       }
 
-      const displayAgent = status.resolvedAgentId ?? session.agentIdName;
+      if (status.bonusEligibility.canReclaim) {
+        setPendingBonusReclaimTarget(userId, {
+          walletAddress: session.walletAddress,
+          agentId: displayAgent,
+          keepSessionConnected: true,
+        });
+      } else {
+        clearPendingBonusReclaimTarget(userId);
+      }
+
       await ctx.reply(
         `✅ Already connected!\n\n` +
         `Address: ${session.walletAddress}\n` +
         (displayAgent ? `Agent ID: ${displayAgent}\n` : '') +
         `${status.freshnessNote}\n\n` +
-        `Tap Complete All Process to run silent preflight checks and review the single combined 5-step preview.`,
-        KB.afterConnect,
+        `Tap Complete All Process to run silent preflight checks and review the single combined 5-step preview.` +
+        bonusNotice,
+        status.bonusEligibility.canReclaim ? KB.afterConnectWithReclaim : KB.afterConnect,
       );
       return;
     }
@@ -245,7 +367,7 @@ export async function handleConnectWallet(ctx: Context): Promise<void> {
       await ctx.reply(qrCaption, KB.connecting);
     }
 
-    // Background verification — immediately checks JAGER eligibility upon binding
+    // Background verification — immediately checks JAGER eligibility & $1 bonus status upon binding
     verifyAndBindSession(
       userId,
       session.qrCodeId,
@@ -261,30 +383,65 @@ export async function handleConnectWallet(ctx: Context): Promise<void> {
             connected.walletAddress,
             connected.agentIdName,
           );
+          const displayAgent = status.resolvedAgentId ?? connected.agentIdName;
+          const bonusNotice = buildBonusReclaimNotice(status.bonusEligibility);
+
           if (status.blocked) {
             if (status.keepSession) {
-              await ctx.reply(status.message, KB.afterConnect);
+              if (status.bonusEligibility.canReclaim) {
+                setPendingBonusReclaimTarget(userId, {
+                  walletAddress: connected.walletAddress,
+                  agentId: displayAgent,
+                  keepSessionConnected: true,
+                });
+              } else {
+                clearPendingBonusReclaimTarget(userId);
+              }
+              await ctx.reply(
+                `${status.message}${bonusNotice}`,
+                status.bonusEligibility.canReclaim ? KB.afterConnectWithReclaim : KB.afterConnect,
+              );
               return;
             }
             // Automatically clear blocked/already-completed wallet concurrently so user can pair a fresh .ai wallet right away
             await disconnectAndResetUserWallet(userId);
+            if (status.bonusEligibility.canReclaim) {
+              setPendingBonusReclaimTarget(userId, {
+                walletAddress: connected.walletAddress,
+                agentId: displayAgent,
+                keepSessionConnected: false,
+              });
+            } else {
+              clearPendingBonusReclaimTarget(userId);
+            }
             await ctx.reply(
               `${status.message}\n\n` +
-              `🔄 This wallet has been signed out automatically. Tap "🔗 Connect Your Binance Wallet" to connect a different eligible .ai wallet.`,
-              status.keyboard,
+              `🔄 This wallet has been signed out automatically. Tap "🔗 Connect Your Binance Wallet" to connect a different eligible .ai wallet.` +
+              bonusNotice,
+              status.bonusEligibility.canReclaim ? KB.startWithReclaim : status.keyboard,
             );
             return;
           }
 
           invalidateUserStartCache(userId);
-          const displayAgent = status.resolvedAgentId ?? connected.agentIdName;
+          if (status.bonusEligibility.canReclaim) {
+            setPendingBonusReclaimTarget(userId, {
+              walletAddress: connected.walletAddress,
+              agentId: displayAgent,
+              keepSessionConnected: true,
+            });
+          } else {
+            clearPendingBonusReclaimTarget(userId);
+          }
+
           await ctx.reply(
             `✅ Wallet connected!\n\n` +
             `Address: ${connected.walletAddress}\n` +
             (displayAgent ? `Agent ID: ${displayAgent}\n` : '') +
             `${status.freshnessNote}\n\n` +
-            `Tap Complete All Process to run silent preflight checks and view the one-confirm 5-step preview.`,
-            KB.afterConnect,
+            `Tap Complete All Process to run silent preflight checks and view the one-confirm 5-step preview.` +
+            bonusNotice,
+            status.bonusEligibility.canReclaim ? KB.afterConnectWithReclaim : KB.afterConnect,
           );
         } catch (e) { logger.warn({ e, userId }, 'Could not send connected message'); }
       },
@@ -315,9 +472,14 @@ export async function handleSwitchWallet(ctx: Context): Promise<void> {
     return;
   }
 
-  if (isUserLocked(userId)) {
+  if (isUserLocked(userId) || isReclaimRunning(userId)) {
     await safeAnswerCb(ctx, 'Job currently running');
-    await ctx.reply('⏳ A job is currently running. Please wait for it to finish or tap Cancel first.', KB.cancelOnly);
+    await ctx.reply(
+      isReclaimRunning(userId)
+        ? '⏳ A $1 bonus reclaim is currently running. Please wait for it to finish or tap Cancel first.'
+        : '⏳ A job is currently running. Please wait for it to finish or tap Cancel first.',
+      KB.cancelOnly,
+    );
     return;
   }
 
@@ -350,6 +512,7 @@ export async function handleSwitchWallet(ctx: Context): Promise<void> {
 
   await safeAnswerCb(ctx, 'Switching to a new wallet…');
 
+  clearPendingBonusReclaimTarget(userId);
   await disconnectAndResetUserWallet(userId);
 
   await handleConnectWallet(ctx);

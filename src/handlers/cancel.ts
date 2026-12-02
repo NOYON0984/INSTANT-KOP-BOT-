@@ -4,7 +4,14 @@
 import { Context } from 'telegraf';
 import { cancelUser } from '../db.js';
 import { clearSession } from '../wallet.js';
-import { isUserLocked, requestCancelExecution, clearPendingPreview } from '../executor.js';
+import {
+  isUserLocked,
+  isReclaimRunning,
+  requestCancelExecution,
+  requestCancelReclaim,
+  clearPendingPreview,
+  clearPendingBonusReclaimTarget,
+} from '../executor.js';
 import { promptPendingPayoutChoice } from './execute.js';
 import { isAdminId } from '../config.js';
 import { KB } from '../keyboards.js';
@@ -22,8 +29,9 @@ export async function handleCancel(ctx: Context): Promise<void> {
     return;
   }
 
-  const wasRunning = isUserLocked(userId);
-  if (!wasRunning && (await promptPendingPayoutChoice(ctx, userId, { resetToChoice: true }))) {
+  const wasRunning        = isUserLocked(userId);
+  const wasReclaimRunning = isReclaimRunning(userId);
+  if (!wasRunning && !wasReclaimRunning && (await promptPendingPayoutChoice(ctx, userId, { resetToChoice: true }))) {
     await safeAnswerCb(ctx, 'Please choose a payment option');
     return;
   }
@@ -31,8 +39,12 @@ export async function handleCancel(ctx: Context): Promise<void> {
   await safeAnswerCb(ctx, 'Cancelling…');
 
   clearPendingPreview(userId);
+  clearPendingBonusReclaimTarget(userId);
   if (wasRunning) {
     requestCancelExecution(userId);
+  }
+  if (wasReclaimRunning) {
+    requestCancelReclaim(userId);
   }
 
   await Promise.all([
@@ -48,7 +60,10 @@ export async function handleCancel(ctx: Context): Promise<void> {
   const msg = wasRunning
     ? '⚠️ Cancellation requested. The running job will stop at the next safe checkpoint.\n\n' +
       'Note: If a transaction was already broadcast, it cannot be recalled.'
-    : '✅ Session cancelled and reset. Use /start to begin again.';
+    : wasReclaimRunning
+      ? '⚠️ Cancellation requested. The $1 bonus reclaim will stop at the next safe checkpoint.\n\n' +
+        'Note: If a claim transaction was already broadcast, it cannot be recalled.'
+      : '✅ Session cancelled and reset. Use /start to begin again.';
 
   await ctx.reply(msg, KB.start);
 }

@@ -77,7 +77,10 @@ import {
   withDbRetry,
   hasCompletedCycleForAgent,
   recordCompletedAgentInMemory,
+  recordClaimedStepEBonusInMemory,
+  recordReclaimedStepEBonus,
   isBotPaused,
+  isEmergencyShutdown,
   isSlotExhaustedShutdown,
   getSlotState,
   invalidateUserReadCache,
@@ -176,15 +179,120 @@ function isHardStopError(err: unknown): boolean {
   );
 }
 
-// Per-user execution locks, preview locks & cancel flags
-const activeLocks  = new Set<number>();
-const previewLocks = new Set<number>();
-const cancelFlags  = new Map<number, boolean>();
+// Per-user execution locks, preview locks, bonus-reclaim locks & cancel flags
+const activeLocks        = new Set<number>();
+const previewLocks       = new Set<number>();
+const cancelFlags        = new Map<number, boolean>();
+const reclaimUserLocks   = new Set<number>();
+const reclaimWalletLocks = new Set<string>();
+const reclaimCancelFlags = new Map<number, boolean>();
+
+export interface PendingBonusReclaimTarget {
+  walletAddress: string;
+  agentId?: string;
+  keepSessionConnected: boolean;
+  createdAt: number;
+}
+
+const PENDING_RECLAIM_TTL_MS      = 30 * 60 * 1000; // 30 minutes
+const MAX_PENDING_RECLAIM_TARGETS = 2_000;
+const pendingBonusReclaimTargets  = new Map<number, PendingBonusReclaimTarget>();
+
+function pruneExpiredReclaimTargets(now: number): void {
+  for (const [uid, t] of pendingBonusReclaimTargets.entries()) {
+    if (now - t.createdAt > PENDING_RECLAIM_TTL_MS) {
+      pendingBonusReclaimTargets.delete(uid);
+    }
+  }
+  if (pendingBonusReclaimTargets.size > MAX_PENDING_RECLAIM_TARGETS) {
+    const excess = pendingBonusReclaimTargets.size - MAX_PENDING_RECLAIM_TARGETS;
+    let removed = 0;
+    for (const uid of pendingBonusReclaimTargets.keys()) {
+      pendingBonusReclaimTargets.delete(uid);
+      removed++;
+      if (removed >= excess) break;
+    }
+  }
+}
+
+export function setPendingBonusReclaimTarget(
+  userId: number,
+  target: Omit<PendingBonusReclaimTarget, 'createdAt'>,
+): PendingBonusReclaimTarget {
+  const now = Date.now();
+  if (pendingBonusReclaimTargets.size >= MAX_PENDING_RECLAIM_TARGETS) {
+    pruneExpiredReclaimTargets(now);
+  }
+  const normalizedWallet = normalizeAddress(target.walletAddress, 'reclaim.walletAddress');
+  const entry: PendingBonusReclaimTarget = {
+    walletAddress: normalizedWallet,
+    agentId: target.agentId?.trim() || undefined,
+    keepSessionConnected: target.keepSessionConnected,
+    createdAt: now,
+  };
+  pendingBonusReclaimTargets.set(userId, entry);
+  return entry;
+}
+
+export function getPendingBonusReclaimTarget(userId: number): PendingBonusReclaimTarget | null {
+  const target = pendingBonusReclaimTargets.get(userId);
+  if (!target) return null;
+  if (Date.now() - target.createdAt > PENDING_RECLAIM_TTL_MS) {
+    pendingBonusReclaimTargets.delete(userId);
+    return null;
+  }
+  return target;
+}
+
+export function clearPendingBonusReclaimTarget(userId: number): void {
+  pendingBonusReclaimTargets.delete(userId);
+}
 
 export function isUserLocked(userId: number): boolean { return activeLocks.has(userId); }
 export function isPreviewInProgress(userId: number): boolean { return previewLocks.has(userId); }
+export function isReclaimRunning(userId: number): boolean { return reclaimUserLocks.has(userId); }
 export function requestCancelExecution(userId: number): void { cancelFlags.set(userId, true); }
+export function requestCancelReclaim(userId: number): void { reclaimCancelFlags.set(userId, true); }
 function isCancelled(userId: number): boolean { return cancelFlags.get(userId) === true; }
+function isReclaimCancelled(userId: number): boolean { return reclaimCancelFlags.get(userId) === true; }
+
+/**
+ * Synchronously reserves BOTH per-user and per-wallet reclaim locks BEFORE any
+ * async Telegram API call to prevent double-taps and cross-user concurrent claims
+ * on the exact same BSC wallet address.
+ */
+export function reserveBonusReclaimLock(
+  userId: number,
+  rawWalletAddress: string,
+): { ok: true; walletAddress: string } | { ok: false; reason: 'user_locked' | 'wallet_locked' | 'invalid_wallet' } {
+  let walletAddress: string;
+  try {
+    walletAddress = normalizeAddress(rawWalletAddress, 'reclaim.reserveWallet');
+  } catch {
+    return { ok: false, reason: 'invalid_wallet' };
+  }
+
+  if (activeLocks.has(userId) || previewLocks.has(userId) || reclaimUserLocks.has(userId)) {
+    return { ok: false, reason: 'user_locked' };
+  }
+
+  const walletLower = walletAddress.toLowerCase();
+  if (reclaimWalletLocks.has(walletLower)) {
+    return { ok: false, reason: 'wallet_locked' };
+  }
+
+  reclaimUserLocks.add(userId);
+  reclaimWalletLocks.add(walletLower);
+  reclaimCancelFlags.set(userId, false);
+  return { ok: true, walletAddress };
+}
+
+/** Releases reserved reclaim locks if startup fails before `runBonusReclaim` begins. */
+export function releaseReservedReclaimLock(userId: number, walletAddress: string): void {
+  reclaimUserLocks.delete(userId);
+  reclaimWalletLocks.delete(walletAddress.trim().toLowerCase());
+  reclaimCancelFlags.delete(userId);
+}
 
 /**
  * Atomically checks that no job is running, consumes a valid (non-expired)
@@ -194,7 +302,7 @@ function isCancelled(userId: number): boolean { return cancelFlags.get(userId) =
 export function reserveExecutionFromPreview(
   userId: number,
 ): { ok: true; preview: CyclePreview } | { ok: false; reason: 'locked' | 'expired' } {
-  if (activeLocks.has(userId)) {
+  if (activeLocks.has(userId) || reclaimUserLocks.has(userId)) {
     return { ok: false, reason: 'locked' };
   }
   const preview = getPendingPreview(userId);
@@ -232,12 +340,18 @@ async function waitForAllowancePropagation(
   }
 }
 
-/** Cancels all active background executions owned by non-admin users when admin stops the bot. */
+/** Cancels all active background executions & bonus reclaims owned by non-admin users when admin stops the bot. */
 export function cancelAllNonAdminExecutions(): number {
   let cancelledCount = 0;
   for (const uid of activeLocks) {
     if (!isAdminId(uid)) {
       cancelFlags.set(uid, true);
+      cancelledCount++;
+    }
+  }
+  for (const uid of reclaimUserLocks) {
+    if (!isAdminId(uid)) {
+      reclaimCancelFlags.set(uid, true);
       cancelledCount++;
     }
   }
@@ -255,6 +369,19 @@ async function sleepWithCancelCheck(userId: number, delayMs: number): Promise<bo
     elapsed += wait;
   }
   return isCancelled(userId);
+}
+
+/** Sleeps in short slices for standalone bonus reclaim retries so Cancel responds immediately. */
+async function sleepWithReclaimCancelCheck(userId: number, delayMs: number): Promise<boolean> {
+  const sliceMs = 350;
+  let elapsed = 0;
+  while (elapsed < delayMs) {
+    if (isReclaimCancelled(userId)) return true;
+    const wait = Math.min(sliceMs, delayMs - elapsed);
+    await new Promise((r) => setTimeout(r, wait));
+    elapsed += wait;
+  }
+  return isReclaimCancelled(userId);
 }
 
 // ─── Pending One-Confirm Previews ─────────────────────────────────────────────
@@ -359,8 +486,8 @@ export async function prepareCyclePreview(userId: number): Promise<PreviewResult
     return { ok: false, reason: '⛔ The bot is currently stopped by the administrator. Please try again later.' };
   }
 
-  if (activeLocks.has(userId) || previewLocks.has(userId)) {
-    return { ok: false, reason: '⏳ A job or preview is already running for your account. Please wait or tap Cancel.' };
+  if (activeLocks.has(userId) || previewLocks.has(userId) || reclaimUserLocks.has(userId)) {
+    return { ok: false, reason: '⏳ A job, preview, or bonus reclaim is already running for your account. Please wait or tap Cancel.' };
   }
 
   previewLocks.add(userId);
@@ -1879,6 +2006,7 @@ export async function runFullExecution(
 
     let claimStatusNote: string | undefined;
     if (claimConfirmed) {
+      recordClaimedStepEBonusInMemory({ walletAddress, agentIdName: resolvedAgentId });
       claimStatusNote = `Confirmed on attempt ${claimAttempts}/${CLAIM_MAX_ATTEMPTS}`;
     } else {
       const reasonDetail = lastClaimReason || 'no claimable reward confirmed';
@@ -2085,5 +2213,493 @@ async function logExecution(
     logger.error({ dbErr, userId, status }, 'logExecution: DB write failed after retries — buffering for background flush');
     queueDeferredExecutionWrite(execPayload, status === 'COMPLETED');
     return { completedCount: status === 'COMPLETED' ? 1 : 0, executionId: null };
+  }
+}
+
+// ─── Standalone $1 Referral Bonus Reclaim Engine (Max 50 Attempts) ───────────
+
+export type BonusReclaimResult =
+  | {
+      ok: true;
+      alreadyClaimed: boolean;
+      walletAddress: string;
+      agentId?: string;
+      txHash: string;
+      paidUsdt: string;
+      attempts: number;
+      maxAttempts: number;
+    }
+  | {
+      ok: false;
+      cancelled: boolean;
+      walletAddress: string;
+      agentId?: string;
+      attempts: number;
+      maxAttempts: number;
+      reason: string;
+    };
+
+/**
+ * Reclaims an unclaimed $1 referral bonus (Step E / jager.live invite-rewards)
+ * for a connected wallet, retrying up to `CLAIM_MAX_ATTEMPTS` (50) attempts with
+ * adaptive backoff — matching Step E's exact claim & confirmation behavior.
+ *
+ * Guarantees:
+ *   - Protected by BOTH per-user (`reclaimUserLocks`) and per-wallet (`reclaimWalletLocks`)
+ *     concurrency locks (released unconditionally in `finally`).
+ *   - Fast-exits on Attempt 1 if the bonus was already claimed (`paidUsdt > 0` or
+ *     confirmed recent payout with `pendingUsdt === 0`) so it never wastes 50 retries.
+ *   - Polls any in-flight `pendingClaimTxHash` before submitting another claim to prevent
+ *     duplicate claims.
+ *   - Respects user cancel and admin shutdown immediately.
+ *   - Persists confirmed claim TX/amount to DB & memory so the Reclaim button never
+ *     reappears for an already-claimed wallet.
+ */
+export async function runBonusReclaim(opts: {
+  userId: number;
+  walletAddress: string;
+  agentId?: string;
+  onStatus: StatusUpdater;
+  lockAlreadyReserved?: boolean;
+}): Promise<BonusReclaimResult> {
+  const { userId, agentId, onStatus, lockAlreadyReserved = false } = opts;
+
+  let walletAddress: string;
+  try {
+    walletAddress = normalizeAddress(opts.walletAddress, 'runBonusReclaim.walletAddress');
+  } catch {
+    if (lockAlreadyReserved) {
+      releaseReservedReclaimLock(userId, opts.walletAddress);
+    }
+    return {
+      ok: false,
+      cancelled: false,
+      walletAddress: opts.walletAddress,
+      agentId,
+      attempts: 0,
+      maxAttempts: CLAIM_MAX_ATTEMPTS,
+      reason: 'Invalid wallet address.',
+    };
+  }
+
+  const walletLower = walletAddress.toLowerCase();
+
+  if (!isAdminId(userId)) {
+    const blockedReason = isEmergencyShutdown()
+      ? 'Bot is currently being updated due to a temporary technical issue.'
+      : isSlotExhaustedShutdown() || getSlotState().remaining <= 0
+        ? 'Slots are currently full. Please wait for the next slot!'
+        : isBotPaused()
+          ? 'The bot is currently paused by the administrator.'
+          : null;
+    if (blockedReason) {
+      if (lockAlreadyReserved) {
+        releaseReservedReclaimLock(userId, walletAddress);
+      }
+      return {
+        ok: false,
+        cancelled: false,
+        walletAddress,
+        agentId,
+        attempts: 0,
+        maxAttempts: CLAIM_MAX_ATTEMPTS,
+        reason: blockedReason,
+      };
+    }
+  }
+
+  if (!lockAlreadyReserved) {
+    const reserved = reserveBonusReclaimLock(userId, walletAddress);
+    if (!reserved.ok) {
+      return {
+        ok: false,
+        cancelled: false,
+        walletAddress,
+        agentId,
+        attempts: 0,
+        maxAttempts: CLAIM_MAX_ATTEMPTS,
+        reason:
+          reserved.reason === 'wallet_locked'
+            ? 'A $1 bonus reclaim is already in progress for this wallet. Please wait.'
+            : 'Another job or bonus reclaim is already running for your account. Please wait.',
+      };
+    }
+  }
+
+  let claimTxHash = '';
+  let paidUsdtStr = '1.0000';
+  let claimConfirmed = false;
+  let alreadyClaimedDetected = false;
+  let claimAttempts = 0;
+  let lastClaimReason = '';
+  let lastClaimEditAt = 0;
+  let pendingClaimTxHash = '';
+  let pendingClaimPaidUsdt: string | undefined;
+  let initialPaidUsdt: number | null = null;
+  let wasCancelled = false;
+  const startedAt = Date.now();
+
+  try {
+    const usdtBeforeClaim = await readUsdtBalance(walletAddress).catch(() => null);
+
+    await onStatus(
+      `🎁 Reclaiming $1 Referral Bonus (max ${CLAIM_MAX_ATTEMPTS} attempts)…\n` +
+      `💳 Wallet: ${walletAddress}\n` +
+      `Checking live reward status…`,
+    );
+
+    for (let attempt = 1; attempt <= CLAIM_MAX_ATTEMPTS; attempt++) {
+      if (isReclaimCancelled(userId)) {
+        wasCancelled = true;
+        lastClaimReason = `cancelled by user at attempt ${attempt - 1}/${CLAIM_MAX_ATTEMPTS}`;
+        logger.info({ userId, walletAddress, claimAttempts }, 'Bonus reclaim stopped due to user cancel');
+        break;
+      }
+
+      if (!isAdminId(userId) && (isEmergencyShutdown() || isBotPaused() || isSlotExhaustedShutdown())) {
+        wasCancelled = true;
+        lastClaimReason = 'bot was paused or entered shutdown during reclaim';
+        logger.info({ userId, walletAddress, attempt }, 'Bonus reclaim stopped due to bot shutdown/pause');
+        break;
+      }
+
+      claimAttempts = attempt;
+      let attemptRateLimited = false;
+      let attemptTransientError = false;
+
+      try {
+        // 1. Poll any previously submitted claim TX receipt first to prevent duplicate claims
+        if (pendingClaimTxHash) {
+          const prevRcpt = await pollTransactionReceipt(pendingClaimTxHash, {
+            timeoutMs: 15_000,
+            pollIntervalMs: 1_500,
+            walletAddress,
+            isCancelled: () => isReclaimCancelled(userId),
+          });
+          if (prevRcpt.state === 'confirmed') {
+            claimConfirmed = true;
+            claimTxHash = pendingClaimTxHash;
+            if (prevRcpt.usdtReceivedFromLogs > 0n) {
+              paidUsdtStr = Number(ethers.formatUnits(prevRcpt.usdtReceivedFromLogs, TOKEN_DECIMALS)).toFixed(4);
+            } else if (pendingClaimPaidUsdt) {
+              paidUsdtStr = pendingClaimPaidUsdt;
+            }
+            logger.info(
+              { userId, walletAddress, attempt, maxAttempts: CLAIM_MAX_ATTEMPTS, claimTxHash, paidUsdt: paidUsdtStr },
+              'Reclaim: previously submitted referral bonus TX confirmed on BSC',
+            );
+            break;
+          }
+          if (prevRcpt.state === 'cancelled') {
+            wasCancelled = true;
+            lastClaimReason = `cancelled while checking claim TX ${pendingClaimTxHash.slice(0, 12)}… (attempt ${attempt}/${CLAIM_MAX_ATTEMPTS})`;
+            break;
+          }
+          if (prevRcpt.state === 'reverted') {
+            lastClaimReason = `claim TX ${pendingClaimTxHash.slice(0, 12)}… reverted on-chain (status=0)`;
+            pendingClaimTxHash = '';
+            pendingClaimPaidUsdt = undefined;
+          } else {
+            lastClaimReason = `claim TX ${pendingClaimTxHash.slice(0, 12)}… still awaiting BSC confirmation`;
+            if (attempt < CLAIM_MAX_ATTEMPTS) {
+              const delayMs = computeClaimDelayMs(attempt, { transientError: true });
+              const now = Date.now();
+              if (attempt <= 2 || now - lastClaimEditAt >= STATUS_THROTTLE_MS) {
+                lastClaimEditAt = now;
+                await onStatus(
+                  `⏳ Reclaiming $1 Bonus — Checking pending claim TX (${pendingClaimTxHash.slice(0, 10)}…, attempt ${attempt}/${CLAIM_MAX_ATTEMPTS})…`,
+                );
+              }
+              if (await sleepWithReclaimCancelCheck(userId, delayMs)) {
+                wasCancelled = true;
+                lastClaimReason = `cancelled by user during reclaim retry (${attempt}/${CLAIM_MAX_ATTEMPTS})`;
+                break;
+              }
+            }
+            continue;
+          }
+        }
+
+        // 2. Check live invite-rewards status
+        const rewardStatus = await checkInviteRewards(walletAddress);
+        if (!rewardStatus.ok) {
+          attemptRateLimited = Boolean(rewardStatus.rateLimited);
+          attemptTransientError = true;
+          lastClaimReason = rewardStatus.error ?? 'invite-rewards API temporarily unavailable';
+          logger.warn(
+            {
+              userId,
+              walletAddress,
+              attempt,
+              maxAttempts: CLAIM_MAX_ATTEMPTS,
+              httpStatus: rewardStatus.httpStatus ?? null,
+              rateLimited: attemptRateLimited,
+              err: lastClaimReason,
+            },
+            'Reclaim: checkInviteRewards transient/rate-limit error — retrying with adaptive backoff',
+          );
+        } else {
+          // Fast-exit on first successful read if the $1 bonus was ALREADY claimed earlier
+          if (
+            initialPaidUsdt === null &&
+            rewardStatus.pendingUsdt === 0 &&
+            (rewardStatus.paidUsdt > 0 || rewardStatus.recentPayoutForWallet != null)
+          ) {
+            alreadyClaimedDetected = true;
+            claimConfirmed = true;
+            claimTxHash = rewardStatus.recentPayoutForWallet?.hash ?? 'already-claimed';
+            paidUsdtStr =
+              rewardStatus.recentPayoutForWallet?.amountUsdt ??
+              (rewardStatus.paidUsdt > 0 ? rewardStatus.paidUsdt.toFixed(4) : '1.0000');
+            logger.info(
+              { userId, walletAddress, paidUsdt: paidUsdtStr, claimTxHash },
+              'Reclaim: $1 referral bonus was already claimed on this wallet',
+            );
+            break;
+          }
+
+          if (initialPaidUsdt === null) initialPaidUsdt = rewardStatus.paidUsdt;
+
+          // 2a. Detect confirmed auto-payout or prior-attempt settlement via recent list
+          if (
+            rewardStatus.pendingUsdt === 0 &&
+            rewardStatus.recentPayoutForWallet &&
+            (rewardStatus.paidUsdt > initialPaidUsdt || rewardStatus.recentPayoutForWallet.at >= startedAt - 120_000)
+          ) {
+            const autoHash = rewardStatus.recentPayoutForWallet.hash;
+            const autoRcpt = await pollTransactionReceipt(autoHash, {
+              timeoutMs: 15_000,
+              pollIntervalMs: 1_500,
+              walletAddress,
+              isCancelled: () => isReclaimCancelled(userId),
+            });
+            if (autoRcpt.state === 'confirmed') {
+              claimConfirmed = true;
+              claimTxHash = autoHash;
+              if (autoRcpt.usdtReceivedFromLogs > 0n) {
+                paidUsdtStr = Number(ethers.formatUnits(autoRcpt.usdtReceivedFromLogs, TOKEN_DECIMALS)).toFixed(4);
+              } else {
+                paidUsdtStr = rewardStatus.recentPayoutForWallet.amountUsdt;
+              }
+              logger.info(
+                { userId, walletAddress, attempt, maxAttempts: CLAIM_MAX_ATTEMPTS, claimTxHash, paidUsdt: paidUsdtStr },
+                'Reclaim: detected confirmed auto-payout / settled $1 referral bonus',
+              );
+              break;
+            }
+            if (autoRcpt.state === 'cancelled') {
+              wasCancelled = true;
+              lastClaimReason = `cancelled while confirming auto-payout TX ${autoHash.slice(0, 12)}…`;
+              break;
+            }
+            if (autoRcpt.state === 'timeout') {
+              pendingClaimTxHash = autoHash;
+              pendingClaimPaidUsdt = rewardStatus.recentPayoutForWallet.amountUsdt;
+              lastClaimReason = `detected in-flight payout TX ${autoHash.slice(0, 12)}… awaiting confirmation`;
+            }
+          }
+
+          // 2b. Fallback settlement detection: paidUsdt increased + on-chain USDT balance delta
+          if (
+            !claimConfirmed &&
+            !pendingClaimTxHash &&
+            rewardStatus.pendingUsdt === 0 &&
+            rewardStatus.paidUsdt > initialPaidUsdt &&
+            usdtBeforeClaim !== null
+          ) {
+            const usdtNow = await readUsdtBalance(walletAddress).catch(() => usdtBeforeClaim);
+            const deltaWei = usdtNow > usdtBeforeClaim ? usdtNow - usdtBeforeClaim : 0n;
+            if (deltaWei > 0n) {
+              claimConfirmed = true;
+              claimTxHash = 'settled-onchain (auto-payout)';
+              paidUsdtStr = Number(ethers.formatUnits(deltaWei, TOKEN_DECIMALS)).toFixed(4);
+              logger.info(
+                { userId, walletAddress, attempt, maxAttempts: CLAIM_MAX_ATTEMPTS, onChainUsdtDelta: paidUsdtStr },
+                'Reclaim: verified $1 referral bonus settled via paidUsdt + USDT balance delta',
+              );
+              break;
+            }
+          }
+
+          if (rewardStatus.rewardsPaused) {
+            lastClaimReason = 'bonus payouts temporarily paused';
+            logger.info(
+              { userId, walletAddress, attempt, maxAttempts: CLAIM_MAX_ATTEMPTS, reason: lastClaimReason },
+              'Reclaim: rewards temporarily paused',
+            );
+          } else if (rewardStatus.pendingUsdt > 0) {
+            const now = Date.now();
+            if (attempt <= 2 || now - lastClaimEditAt >= STATUS_THROTTLE_MS) {
+              lastClaimEditAt = now;
+              await onStatus(
+                `🎁 Reclaiming ${rewardStatus.pendingUsdt} USDT referral bonus (attempt ${attempt}/${CLAIM_MAX_ATTEMPTS})…`,
+              );
+            }
+
+            const claimRes = await claimInviteRewards(walletAddress);
+            if (claimRes.claimed && claimRes.txHash) {
+              const candidateHash = claimRes.txHash;
+              const candidatePaid = claimRes.paidUsdt ?? rewardStatus.pendingUsdt.toFixed(4);
+              pendingClaimTxHash = candidateHash;
+              pendingClaimPaidUsdt = candidatePaid;
+
+              await onStatus(
+                `⏳ Reclaim TX submitted (${candidateHash.slice(0, 10)}…, attempt ${attempt}/${CLAIM_MAX_ATTEMPTS}). Waiting for BSC confirmation…`,
+              );
+
+              const claimReceipt = await pollTransactionReceipt(candidateHash, {
+                timeoutMs: 45_000,
+                pollIntervalMs: 1_500,
+                walletAddress,
+                isCancelled: () => isReclaimCancelled(userId),
+              });
+
+              if (claimReceipt.state === 'confirmed') {
+                claimConfirmed = true;
+                claimTxHash = candidateHash;
+                if (claimReceipt.usdtReceivedFromLogs > 0n) {
+                  paidUsdtStr = Number(ethers.formatUnits(claimReceipt.usdtReceivedFromLogs, TOKEN_DECIMALS)).toFixed(4);
+                } else {
+                  paidUsdtStr = candidatePaid;
+                }
+                logger.info(
+                  {
+                    userId,
+                    walletAddress,
+                    attempt,
+                    maxAttempts: CLAIM_MAX_ATTEMPTS,
+                    claimTxHash,
+                    paidUsdt: paidUsdtStr,
+                    blockNumber: claimReceipt.receipt.blockNumber,
+                  },
+                  'Reclaim: $1 referral bonus confirmed on BSC',
+                );
+                break;
+              }
+
+              if (claimReceipt.state === 'cancelled') {
+                wasCancelled = true;
+                lastClaimReason = `cancelled while waiting for claim TX ${candidateHash.slice(0, 12)}… (attempt ${attempt}/${CLAIM_MAX_ATTEMPTS})`;
+                break;
+              }
+
+              if (claimReceipt.state === 'timeout') {
+                lastClaimReason = `claim TX ${candidateHash.slice(0, 12)}… receipt timed out (will re-poll)`;
+              } else {
+                pendingClaimTxHash = '';
+                pendingClaimPaidUsdt = undefined;
+                lastClaimReason = `claim TX ${candidateHash.slice(0, 12)}… reverted on-chain (status=0)`;
+              }
+              logger.warn(
+                { userId, walletAddress, attempt, maxAttempts: CLAIM_MAX_ATTEMPTS, candidateHash, state: claimReceipt.state },
+                'Reclaim: claim TX did not confirm — retrying within 50-attempt cap',
+              );
+            } else {
+              attemptRateLimited = Boolean(claimRes.rateLimited || claimRes.isPendingInFlight);
+              lastClaimReason = claimRes.reason ?? 'claim endpoint returned not claimed';
+              logger.info(
+                {
+                  userId,
+                  walletAddress,
+                  attempt,
+                  maxAttempts: CLAIM_MAX_ATTEMPTS,
+                  pendingUsdt: rewardStatus.pendingUsdt,
+                  rateLimited: attemptRateLimited,
+                  reason: lastClaimReason,
+                },
+                'Reclaim: claim attempt did not succeed — retrying within 50-attempt cap',
+              );
+            }
+          } else {
+            lastClaimReason = 'no pending referral reward credited yet';
+            logger.info(
+              { userId, walletAddress, attempt, maxAttempts: CLAIM_MAX_ATTEMPTS, pendingUsdt: rewardStatus.pendingUsdt },
+              'Reclaim: pendingUsdt is 0 — retrying within 50-attempt cap',
+            );
+          }
+        }
+      } catch (claimErr) {
+        attemptTransientError = true;
+        attemptRateLimited = /429|rate.?limit|too.?many/i.test(String((claimErr as Error)?.message ?? ''));
+        lastClaimReason = summarizeRetryError(claimErr);
+        logger.warn(
+          { userId, walletAddress, attempt, maxAttempts: CLAIM_MAX_ATTEMPTS, err: lastClaimReason },
+          'Reclaim: attempt threw error — retrying within 50-attempt cap',
+        );
+      }
+
+      if (attempt < CLAIM_MAX_ATTEMPTS) {
+        const delayMs = computeClaimDelayMs(attempt, {
+          rateLimited: attemptRateLimited,
+          transientError: attemptTransientError,
+        });
+        const now = Date.now();
+        if (attempt <= 2 || now - lastClaimEditAt >= STATUS_THROTTLE_MS) {
+          lastClaimEditAt = now;
+          await onStatus(
+            `🔁 Reclaiming $1 Bonus — Attempt ${attempt}/${CLAIM_MAX_ATTEMPTS} pending (${lastClaimReason}).\n` +
+            `Retrying in ${(delayMs / 1000).toFixed(1)}s… (tap Cancel to stop)`,
+          );
+        }
+        if (await sleepWithReclaimCancelCheck(userId, delayMs)) {
+          wasCancelled = true;
+          lastClaimReason = `cancelled by user during reclaim retry (${attempt}/${CLAIM_MAX_ATTEMPTS})`;
+          break;
+        }
+      }
+    }
+
+    if (claimConfirmed) {
+      await recordReclaimedStepEBonus({
+        walletAddress,
+        agentIdName: agentId,
+        txHash: claimTxHash || 'confirmed-onchain',
+        amountUsdt: paidUsdtStr,
+        attempts: claimAttempts,
+        telegramUserId: userId,
+      });
+
+      return {
+        ok: true,
+        alreadyClaimed: alreadyClaimedDetected,
+        walletAddress,
+        agentId,
+        txHash: claimTxHash || 'confirmed-onchain',
+        paidUsdt: paidUsdtStr,
+        attempts: claimAttempts,
+        maxAttempts: CLAIM_MAX_ATTEMPTS,
+      };
+    }
+
+    const finalReason = lastClaimReason || 'no claimable referral bonus confirmed after 50 attempts';
+    logger.warn(
+      { userId, walletAddress, claimAttempts, maxAttempts: CLAIM_MAX_ATTEMPTS, cancelled: wasCancelled, reason: finalReason },
+      'Bonus reclaim finished without confirmation',
+    );
+    return {
+      ok: false,
+      cancelled: wasCancelled,
+      walletAddress,
+      agentId,
+      attempts: claimAttempts,
+      maxAttempts: CLAIM_MAX_ATTEMPTS,
+      reason: finalReason,
+    };
+  } catch (err) {
+    const errMsg = summarizeRetryError(err);
+    logger.error({ userId, walletAddress, err: errMsg }, 'Unexpected error in runBonusReclaim');
+    return {
+      ok: false,
+      cancelled: false,
+      walletAddress,
+      agentId,
+      attempts: claimAttempts,
+      maxAttempts: CLAIM_MAX_ATTEMPTS,
+      reason: errMsg,
+    };
+  } finally {
+    reclaimUserLocks.delete(userId);
+    reclaimWalletLocks.delete(walletLower);
+    reclaimCancelFlags.delete(userId);
   }
 }

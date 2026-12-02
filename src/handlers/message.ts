@@ -13,6 +13,7 @@ import {
   handleChooseAgentWalletPayout,
   handleClaimReward,
   handlePayoutWalletInput,
+  handleReclaimBonus,
 } from './execute.js';
 import { handleMyJobs } from './jobs.js';
 import { handleCancel } from './cancel.js';
@@ -172,6 +173,9 @@ export async function handleMessage(ctx: Context): Promise<void> {
       return handleChooseBep20Payout(ctx);
     case BTN.PAYOUT_AGENT_WALLET:
       return handleChooseAgentWalletPayout(ctx);
+    case BTN.RECLAIM_BONUS:
+    case BTN.RETRY_RECLAIM_BONUS:
+      return handleReclaimBonus(ctx);
     case BTN.MY_JOBS:
       return handleMyJobs(ctx);
     case BTN.CANCEL:

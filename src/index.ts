@@ -32,6 +32,7 @@ import {
   handleChooseAgentWalletPayout,
   handleSkipPayoutWallet,
   handleClaimReward,
+  handleReclaimBonus,
 } from './handlers/execute.js';
 import { handleMyJobs }        from './handlers/jobs.js';
 import { handleCancel }        from './handlers/cancel.js';
@@ -140,6 +141,7 @@ bot.command('menu',             handleHome);            // Main Menu alias
 bot.command('connect',          handleConnectWallet);   // /connect alias
 bot.command('switch_wallet',    handleSwitchWallet);    // Disconnect current wallet & pair next .ai ID
 bot.command('mint',             handleCompleteProcess); // /mint alias
+bot.command('reclaim',          handleReclaimBonus);    // Reclaim unclaimed $1 referral bonus
 bot.command('status',           handleMyJobs);          // Personal status & incomplete/completed counts
 bot.command('my_jobs',          handleMyJobs);          // Personal status alias
 
@@ -172,6 +174,8 @@ bot.action('payout_bep20',          handleChooseBep20Payout);
 bot.action('payout_agent_wallet',   handleChooseAgentWalletPayout);
 bot.action('skip_payout_wallet',    handleSkipPayoutWallet);
 bot.action('claim_reward',          handleClaimReward);
+bot.action('reclaim_bonus',         handleReclaimBonus);
+bot.action('retry_reclaim_bonus',   handleReclaimBonus);
 bot.action('my_jobs',               handleMyJobs);
 bot.action('cancel',                handleCancel);
 

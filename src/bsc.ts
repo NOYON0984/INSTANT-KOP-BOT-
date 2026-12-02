@@ -903,6 +903,10 @@ export interface WalletFreshnessResult {
   quota: bigint;
   remaining: bigint;
   paidOnce: boolean;
+  /** Live invite reward metadata from jager.live/api/agent/status (when available). */
+  apiInvitePendingUsdt?: number;
+  apiInvitePaidUsdt?: number;
+  apiReferrer?: string | null;
 }
 
 /** Builds a clear English "Wallet Not Eligible" or limit message for users. */
@@ -974,6 +978,14 @@ export async function checkWalletFreshness(rawWalletAddress: string): Promise<Wa
       readMintOpened().catch(() => null),
     ]);
 
+    const apiInviteMeta = apiStatus
+      ? {
+          apiInvitePendingUsdt: apiStatus.pendingUsdt,
+          apiInvitePaidUsdt: apiStatus.paidUsdt,
+          apiReferrer: apiStatus.referrer,
+        }
+      : {};
+
     // Authoritative live pause/open check directly against on-chain JagentMintV2 (`paused()`, `opened()`).
     // IMPORTANT: Do NOT block on `apiStatus.siteEntryOpen === false` — that flag only indicates
     // whether the external web UI builds transactions, NOT whether the BSC contract itself is paused.
@@ -1003,6 +1015,7 @@ export async function checkWalletFreshness(rawWalletAddress: string): Promise<Wa
         quota: onChain.quota,
         remaining: onChain.remainingQuota,
         paidOnce: onChain.paidOnce,
+        ...apiInviteMeta,
       };
     }
 
@@ -1022,6 +1035,7 @@ export async function checkWalletFreshness(rawWalletAddress: string): Promise<Wa
         quota: 0n,
         remaining: 0n,
         paidOnce: false,
+        ...apiInviteMeta,
       };
     }
 
@@ -1056,6 +1070,7 @@ export async function checkWalletFreshness(rawWalletAddress: string): Promise<Wa
         quota,
         remaining,
         paidOnce,
+        ...apiInviteMeta,
       };
     }
 
@@ -1070,6 +1085,7 @@ export async function checkWalletFreshness(rawWalletAddress: string): Promise<Wa
         quota,
         remaining,
         paidOnce,
+        ...apiInviteMeta,
       };
     }
 
@@ -1094,6 +1110,7 @@ export async function checkWalletFreshness(rawWalletAddress: string): Promise<Wa
       quota,
       remaining,
       paidOnce,
+      ...apiInviteMeta,
     };
   } catch (err) {
     const detail = (err as Error)?.message ?? 'RPC error';
@@ -1109,6 +1126,99 @@ export async function checkWalletFreshness(rawWalletAddress: string): Promise<Wa
       paidOnce: false,
     };
   }
+}
+
+// ─── $1 Referral Bonus Reclaim Eligibility Check (NEVER cached) ──────────────
+
+export interface BonusReclaimEligibility {
+  canReclaim: boolean;
+  alreadyClaimed: boolean;
+  pendingUsdt: number;
+  paidUsdt: number;
+  rewardsPaused: boolean;
+  recentPayoutHash?: string;
+  apiOk: boolean;
+}
+
+/**
+ * Checks live invite-rewards status with one quick transient retry so brief
+ * HTTP/429 blips during wallet connect do not hide an eligible unclaimed $1 bonus.
+ */
+export async function checkInviteRewardsWithRetry(
+  rawWalletAddress: string,
+): Promise<InviteRewardsStatus> {
+  const first = await checkInviteRewards(rawWalletAddress);
+  if (first.ok) return first;
+  await new Promise((r) => setTimeout(r, 800));
+  return await checkInviteRewards(rawWalletAddress);
+}
+
+/**
+ * Pure evaluator determining whether the connected wallet has already claimed
+ * the $1 referral bonus or should be offered the "Reclaim Your $1 Bonus" button.
+ *
+ * Rules:
+ *   - NEVER shows the button if the $1 bonus is already claimed (paidUsdt > 0,
+ *     confirmed recent payout, or DB Step E claim recorded) and pendingUsdt <= 0.
+ *   - Shows the button when pendingUsdt > 0, OR when the wallet has already
+ *     minted/completed (`minted > 0 || paidOnce || localCompleted`) and has not
+ *     claimed the $1 bonus yet.
+ *   - Does NOT show the button to unminted fresh wallets or NO_AGENT_ID wallets
+ *     with 0 pending bonus.
+ */
+export function evaluateBonusReclaimEligibility(opts: {
+  inviteRewards: InviteRewardsStatus;
+  freshness: WalletFreshnessResult;
+  localCompleted: boolean;
+  dbBonusClaimed: boolean;
+}): BonusReclaimEligibility {
+  const { inviteRewards, freshness, localCompleted, dbBonusClaimed } = opts;
+
+  const effectivePendingUsdt = Math.max(
+    inviteRewards.ok ? inviteRewards.pendingUsdt : 0,
+    freshness.apiInvitePendingUsdt ?? 0,
+  );
+  const effectivePaidUsdt = Math.max(
+    inviteRewards.ok ? inviteRewards.paidUsdt : 0,
+    freshness.apiInvitePaidUsdt ?? 0,
+  );
+  const recentPayoutHash = inviteRewards.ok
+    ? inviteRewards.recentPayoutForWallet?.hash
+    : undefined;
+  const hasRecentPayout = Boolean(recentPayoutHash);
+
+  const alreadyClaimed =
+    (effectivePaidUsdt > 0 || hasRecentPayout || dbBonusClaimed) &&
+    effectivePendingUsdt <= 0;
+
+  if (alreadyClaimed) {
+    return {
+      canReclaim: false,
+      alreadyClaimed: true,
+      pendingUsdt: effectivePendingUsdt,
+      paidUsdt: effectivePaidUsdt,
+      rewardsPaused: inviteRewards.rewardsPaused,
+      recentPayoutHash,
+      apiOk: inviteRewards.ok,
+    };
+  }
+
+  const hasMintedOrCompleted =
+    localCompleted || freshness.minted > 0n || freshness.paidOnce;
+
+  const canReclaim =
+    effectivePendingUsdt > 0 ||
+    (hasMintedOrCompleted && (inviteRewards.ok || localCompleted));
+
+  return {
+    canReclaim,
+    alreadyClaimed: false,
+    pendingUsdt: effectivePendingUsdt,
+    paidUsdt: effectivePaidUsdt,
+    rewardsPaused: inviteRewards.rewardsPaused,
+    recentPayoutHash,
+    apiOk: inviteRewards.ok,
+  };
 }
 
 // ─── Expected Mint Output & PancakeSwap V2 Sell Quote (JAGENT → USDT) ────────
